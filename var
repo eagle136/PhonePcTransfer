@@ -4,4 +4,4 @@
 # Android versionCode 自动按 主*10000 + 次*100 + 补丁 计算（1.2.6 -> 10206）
 # 如需强制指定 versionCode，取消下一行注释并填写：
 # VERSION_CODE=10207
-VERSION=1.2.13
+VERSION=1.3.0

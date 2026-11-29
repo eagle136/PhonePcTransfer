@@ -23,10 +23,13 @@
          这是安装期普通权限，不需要运行时弹窗。 -->
     <uses-permission android:name="android.permission.CHANGE_WIFI_MULTICAST_STATE" />
 
-    <!-- ===== 本地网络（Android 16/API 36+ 的硬前提）=====
+    <!-- ===== 本地网络（Android 17 / API 37+ 的硬前提）=====
          未声明且未经用户允许的 App，它发出的**局域网包会被系统按 uid 直接丢弃**：
          TCP 表现为 connect 超时、UDP 双向静默消失，而同机 shell 用户实测连通。
-         本应用全部功能都建立在局域网直连上，缺这条 = 一台设备都连不上。 -->
+         本应用全部功能都建立在局域网直连上，缺这条 = 一台设备都连不上。
+         ⚠️ 这条权限只有 Android 17(API 37) 及以上才存在：低版本系统里它根本不存在，
+         对它 checkSelfPermission 永远 DENIED、requestPermissions 也永远授予不了 ——
+         所以运行期只在 API 37+ 且系统确有该权限时申请（见 util/BootPerms.list），否则会每次冷启动白弹一次。 -->
     <uses-permission android:name="android.permission.ACCESS_LOCAL_NETWORK" />
 
     <!-- ===== 前台服务：WiFi/热点可用时保持链路常驻 ===== -->

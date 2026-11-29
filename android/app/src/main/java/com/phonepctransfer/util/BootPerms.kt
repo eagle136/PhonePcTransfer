@@ -37,11 +37,16 @@ data class BootPerm(
 
 object BootPerms {
 
-    /** 引入「本地网络」门禁的最低 API（Android 16）；此版本以下系统不做局域网拦截 */
-    private const val SDK_LOCAL_NETWORK_GATE = 36
+    /**
+     * 引入「本地网络」运行时权限的最低 API = **37（Android 17）**。
+     * Android 16（API 36）只是「选择启用」阶段（临时借用 NEARBY_WIFI_DEVICES，现已废弃），且 ACCESS_LOCAL_NETWORK 这条权限在系统里根本不存在：
+     * 按 36 就列进启动队列时，checkSelfPermission 永远是 DENIED、requestPermissions 也永远拿不到，
+     * 用户怎么点都授予不了 → 每次冷启动都白弹一次（这就是「低版本一直弹」的根因）。
+     */
+    private const val SDK_LOCAL_NETWORK_GATE = 37
 
     /**
-     * 本地网络（`ACCESS_LOCAL_NETWORK`，API 36+）。
+     * 本地网络（`ACCESS_LOCAL_NETWORK`，**仅 Android 17/API 37+**）。
      * **排在队列最前**：不给它，局域网里的 TCP 会 connect 超时、UDP 双向静默消失，表现就是「一台设备都扫不到 / 连不上」，其它权限再怎么给都没用
      *（实测：同机 shell 用户能连通，App 自己的 uid 被系统丢包）。
      */
@@ -94,7 +99,7 @@ object BootPerms {
 
     /**
      * 授予之后**要重启进程一次**的项：本地网络 + 文件读取（API 33+ 的三条 READ_MEDIA_*，低版本是整体存储）。
-     * 原因：**授权前建好的 socket 不会随权限变化** —— Android 16+ 未允许本地网络时，28765/28766 已经在「按 uid 丢弃局域网包」的规则下绑好了，
+     * 原因：**授权前建好的 socket 不会随权限变化** —— Android 17+ 未允许本地网络时，28765/28766 已经在「按 uid 丢弃局域网包」的规则下绑好了，
      * 授权后旧进程照样连不上（实测：授权后立刻连仍超时，重启进程才通）；留在原地继续用 = 用户点了允许却还是「功能异常」。
      * 其余项（通知 / 麦克风 / 相机 / 悬浮窗 / 全屏通知 / 装应用）授予后不需要重启，就地继续问答。
      */
@@ -103,18 +108,24 @@ object BootPerms {
     )
 
     /**
-     * 当前设备上**全部适用**的权限，按申请顺序排列；会按 SDK 版本裁剪：API 33+ 用三条 READ_MEDIA_*、低版本用一条 READ_EXTERNAL_STORAGE；
-     * USE_FULL_SCREEN_INTENT 只在 API 34+ 才存在（低版本列了反而误导）；ACCESS_LOCAL_NETWORK 只在 API 36+ 才拦（低版本列出来会一直显示「未授予」）。
+     * 当前设备上**全部适用**的权限，按申请顺序排列；会按 SDK 版本与「系统是否真的定义了这条权限」双重裁剪：
+     * API 33+ 用三条 READ_MEDIA_*、低版本用一条 READ_EXTERNAL_STORAGE；
+     * USE_FULL_SCREEN_INTENT 只在 API 34+ 才存在（低版本列了反而误导）；
+     * ACCESS_LOCAL_NETWORK 只在 **API 37+ 且系统确实有这条权限**时才列（低版本/没有该权限时列出来会一直显示「未授予」并反复弹）。
      * 队列里的每一项单独一问（三按钮：前往 / 取消 / 不需要），不再合并成一张说明单；无障碍保活见 [ID_A11Y]，它不在这一列里。
      */
-    fun list(): List<BootPerm> {
+    fun list(ctx: Context): List<BootPerm> {
         val out = mutableListOf<BootPerm>()
 
         // ---------- 运行时权限：连不上任何设备的那一道坎，放在最前 ----------
-        if (Build.VERSION.SDK_INT >= SDK_LOCAL_NETWORK_GATE) {
+        // 只列「本机真的有这条运行时权限 + 系统版本在 Android 17 以上」时才自动问：
+        // Android 16 及以下（含系统里根本没这条权限的 ROM）整项不出现，杜绝「每次冷启动白弹一次」；
+        // 若个别 ROM 在 Android 16 上回移了这条权限并真的会拦局域网，由主界面常驻提示条 + 设置页手动申请兜底
+        //（见 lanPermissionAvailable / lanPermissionMissing），同样不会自动弹。
+        if (Build.VERSION.SDK_INT >= SDK_LOCAL_NETWORK_GATE && lanPermissionAvailable(ctx)) {
             out += BootPerm(
                 ID_LAN, "本地网络",
-                "与同一局域网里的电脑、另一台手机直连互传（Android 16+ 不允许则全部设备都扫不到、也连不上）",
+                "与同一局域网里的电脑、另一台手机直连互传（Android 17+ 不允许则全部设备都扫不到、也连不上）",
                 PermKind.RUNTIME, Manifest.permission.ACCESS_LOCAL_NETWORK
             )
         }
@@ -192,8 +203,65 @@ object BootPerms {
         return out
     }
 
+    /**
+     * 系统是否真的定义了这条权限（`getPermissionInfo` 找不到 = 当前 ROM/版本没有它）。
+     * 只有定义过、且是「运行时（dangerous）权限」的，才可能被系统拦、也才有可能申请到。
+     */
+    private fun sysHas(ctx: Context, perm: String): Boolean =
+        runCatching { ctx.packageManager.getPermissionInfo(perm, 0); true }.getOrDefault(false)
+
+    /** 该权限在系统里是否是运行时（dangerous）权限：只有这种才弹框、才有「已授予/未授予」之分 */
+    private fun isRuntimePerm(ctx: Context, perm: String): Boolean = runCatching {
+        val info = ctx.packageManager.getPermissionInfo(perm, 0)
+        (info.protectionLevel and android.content.pm.PermissionInfo.PROTECTION_MASK_BASE) ==
+            android.content.pm.PermissionInfo.PROTECTION_DANGEROUS
+    }.getOrDefault(false)
+
+    /**
+     * 本机是否**真的存在**「本地网络」运行时权限（需要按运行时权限对待）。
+     *
+     * 不再只看版本号：Android 17(API 37) 是官方引入版本，但部分 ROM 在 Android 16 上
+     * 回移/预置了同名权限（有的还真的会拦局域网并弹系统框），只看 `SDK_INT >= 37`
+     * 就会出现「系统在拦、App 却不认这条权限」或「系统根本没有、App 却一直问」两种错配。
+     * 判据：系统定义过 + 保护级别是 dangerous（安装期的 normal/signature 权限不需要也不该申请）。
+     */
+    fun lanPermissionAvailable(ctx: Context): Boolean {
+        val perm = Manifest.permission.ACCESS_LOCAL_NETWORK
+        if (!sysHas(ctx, perm)) return false
+        // Android 17+ 一律按「需要这条运行时权限」对待（即便未来 protectionLevel 语义调整也不会漏判）；
+        // Android 16 及以下只有在 ROM 真把它做成运行时权限时才算数，避免对着一条安装期权限空弹。
+        return Build.VERSION.SDK_INT >= SDK_LOCAL_NETWORK_GATE || isRuntimePerm(ctx, perm)
+    }
+
+    /**
+     * 本地网络权限是否处于「系统会拦、但用户没给」的状态（供主界面常驻提示条用）。
+     * 本机没有这条权限 / 已授予 → false（不显示任何提示）。
+     */
+    fun lanPermissionMissing(ctx: Context): Boolean {
+        val perm = Manifest.permission.ACCESS_LOCAL_NETWORK
+        return lanPermissionAvailable(ctx) &&
+            ctx.checkSelfPermission(perm) != PackageManager.PERMISSION_GRANTED
+    }
+
+    /** 诊断用一行摘要（只在日志里出现，便于真机排查「到底是谁在弹」） */
+    fun lanPermissionDebug(ctx: Context): String {
+        val perm = Manifest.permission.ACCESS_LOCAL_NETWORK
+        val exists = sysHas(ctx, perm)
+        val level = runCatching {
+            ctx.packageManager.getPermissionInfo(perm, 0).protectionLevel
+        }.getOrDefault(-1)
+        val granted = ctx.checkSelfPermission(perm) == PackageManager.PERMISSION_GRANTED
+        return "sdk=${Build.VERSION.SDK_INT} exists=$exists level=$level runtime=${isRuntimePerm(ctx, perm)} granted=$granted"
+    }
+
     /** 该项当前是否**已授予 / 已开启**（已满足则流程直接跳过，不再打扰） */
     fun granted(ctx: Context, p: BootPerm): Boolean = when (p.id) {
+        // 本机没有这条权限（多数 Android 16 及以下）= 没有任何局域网拦截，视作已满足；
+        // 有则按真实授权状态判断（同一 NEARBY_DEVICES 组的蓝牙等权限被授予时，系统会自动连带授予它）
+        ID_LAN -> !lanPermissionAvailable(ctx) ||
+            ctx.checkSelfPermission(Manifest.permission.ACCESS_LOCAL_NETWORK) ==
+            PackageManager.PERMISSION_GRANTED
+
         ID_OVERLAY -> Settings.canDrawOverlays(ctx)
 
         // 低版本无此开关，视作已满足（list() 里本来也不会列它）

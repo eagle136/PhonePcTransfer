@@ -886,6 +886,8 @@ public final class ChatWindow {
         // 档位：常规 15（=发送文件按钮同档）
         input.setFont(new Font(UI_FONT, Font.PLAIN, Ui.FS_STD));
         Ui.field(input);
+        // 右键菜单（复制/粘贴/剪切/删除/全选 + 撤销/重做）：不依赖 LAF 自带的文本菜单，鼠标也能用
+        InputMenu.install(input);
         input.addActionListener(e -> sendInput());
         bottom.add(input, BorderLayout.CENTER);
 
@@ -957,6 +959,8 @@ public final class ChatWindow {
             return;
         }
         input.setText("");
+        // 发送即清撤销栈：否则右键「撤销」/ Ctrl+Z 会把刚发出去的文本又撤回到输入框，容易误发两遍
+        InputMenu.resetUndo(input);
         link.sendText(t);
         link.syncNow();
     }

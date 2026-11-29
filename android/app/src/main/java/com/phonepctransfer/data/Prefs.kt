@@ -295,6 +295,16 @@ class Prefs(private val ctx: Context) {
         get() = sp.getStringSet(K_PERM_NEVER, emptySet()) ?: emptySet()
         set(v) = sp.edit().putStringSet(K_PERM_NEVER, v.toSet()).apply()
 
+    /**
+     * 「本地网络」（Android 17/API 37+）的启动说明**已经自动弹过一次**。
+     * 置上后冷启动不再自动弹这一项（系统那边还有「拒绝次数重置」策略，不自己收口就会反复弹）；
+     * 之后由主界面常驻提示条 / 设置页手动申请，用户点了才走系统弹框。
+     * 设置页「重新开启启动权限与保活询问」会把它清掉。
+     */
+    var lanPermPrompted: Boolean
+        get() = sp.getBoolean(K_LAN_PROMPTED, false)
+        set(v) = sp.edit().putBoolean(K_LAN_PROMPTED, v).apply()
+
     /** 「刚因授权而自杀重启」的一次性标记：重启后第一个 onCreate 读掉并 toast 解释 */
     var permRestartNotice: Boolean
         get() = sp.getBoolean(K_PERM_RESTART, false)
@@ -1284,6 +1294,8 @@ class Prefs(private val ctx: Context) {
         const val K_PERM_NEVER = "perm_never_ask"
         /** 刚因授予权限而自杀重启，重启后第一次 onCreate 消费（见 Prefs.permRestartNotice） */
         const val K_PERM_RESTART = "perm_restart_notice"
+        /** 本地网络启动说明是否已自动弹过一次（见 Prefs.lanPermPrompted） */
+        const val K_LAN_PROMPTED = "lan_perm_prompted"
         /** 「这类文件用这个程序打开」的前缀键，后接 MIME（见 Prefs.openerOf） */
         const val K_OPENER = "opener."
         const val K_VIDEO_ENABLED = "video_enabled"

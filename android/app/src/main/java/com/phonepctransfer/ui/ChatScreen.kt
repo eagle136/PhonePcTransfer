@@ -933,6 +933,36 @@ private fun Banner(text: String, warn: Boolean = false) {
 }
 
 /**
+ * 「本地网络」权限缺失时的常驻提示条（**仅 Android 17+ 且系统确有该权限时出现**）。
+ * 启动说明只自动弹一次，之后不再弹窗打扰；想开时点这条即可 → AppCore.lanPermRequester
+ *（MainActivity 里走系统弹框；已被永久拒绝则直接送到本应用权限页）。
+ * 用 tertiaryContainer 与「未连 WiFi」等警告条区分：这条是「能修」的，带明确点击动作。
+ */
+@Composable
+private fun LanPermBanner() {
+    Row(
+        modifier = Modifier
+            .fillMaxWidth()
+            .background(MaterialTheme.colorScheme.tertiaryContainer)
+            .clickable { AppCore.lanPermRequester?.invoke() }
+            .padding(horizontal = 12.dp, vertical = 6.dp),
+        verticalAlignment = Alignment.CenterVertically
+    ) {
+        GlyphIcon(
+            Glyph.WARN,
+            size = 13.dp,
+            color = MaterialTheme.colorScheme.onTertiaryContainer
+        )
+        Spacer(Modifier.width(6.dp))
+        Text(
+            "「本地网络」未允许：现在扫不到也连不上设备。点这里允许（Android 17+）",
+            style = MaterialTheme.typography.labelMedium,
+            color = MaterialTheme.colorScheme.onTertiaryContainer
+        )
+    }
+}
+
+/**
  * 通话状态条:非IDLE时显示在聊天区顶部。
  * TALKING:绿底"正在通话 <对方名> <mm:ss> [挂断]";OUTGOING:黄底"正在呼叫 <对方名>… [取消]";INCOMING:黄底"收到 <对方名> 的来电…" */
 @Composable
@@ -1140,7 +1170,11 @@ private fun BottomArea(compact: Boolean, onPickFile: () -> Unit, onPickFolder: (
                 .windowInsetsPadding(WindowInsets.navigationBars)
                 .windowInsetsPadding(WindowInsets.ime)
         ) {
-            if (!AppCore.lanInfo.available) {
+            // 「本地网络」权限没给（Android 17+）= 局域网包被系统整包丢弃，优先级最高；
+            // 这条是常驻可点提示（不是弹窗），避免每次启动反复弹说明
+            if (AppCore.lanPermMissing) {
+                LanPermBanner()
+            } else if (!AppCore.lanInfo.available) {
                 Banner(AppCore.lanInfo.detail, warn = true)
             } else if (AppCore.vpnActive) {
                 Banner("检测到 VPN 已开启，网络连接可能失败；建议关闭 VPN 或把本应用加入放行名单", warn = true)

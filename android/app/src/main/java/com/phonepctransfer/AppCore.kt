@@ -33,6 +33,7 @@ import com.phonepctransfer.net.PairUi
 import com.phonepctransfer.net.TransferKeywords
 import com.phonepctransfer.net.fastConnect
 import com.phonepctransfer.util.BusyLock
+import com.phonepctransfer.util.BootPerms
 import com.phonepctransfer.util.Clip
 import com.phonepctransfer.util.FileIO
 import com.phonepctransfer.util.LanGate
@@ -133,6 +134,14 @@ object AppCore {
         internal set
     /** 本机是否有 VPN 在运行 */
     var vpnActive by mutableStateOf(false)
+        internal set
+
+    /**
+     * 「本地网络」权限缺失（**仅 Android 17+ 且系统确有该权限时才可能为 true**）。
+     * 主界面据此显示常驻可点提示条：启动说明只自动弹一次，之后不再弹窗打扰，
+     * 用户想开时点这条提示即可（见 util/BootPerms.lanPermissionMissing）。
+     */
+    var lanPermMissing by mutableStateOf(false)
         internal set
     var localIp by mutableStateOf("-")
         internal set
@@ -672,6 +681,9 @@ object AppCore {
     fun refreshLan() {
         val info = gate.check(prefs.forceLanEnabled)
         lanInfo = info
+        // 「本地网络」权限（仅 Android 17+ 有）：每轮对一次，界面常驻提示条跟着授权状态进出；
+        // 低版本/系统没有该权限 → BootPerms 返回 false，不会出现任何提示
+        lanPermMissing = BootPerms.lanPermissionMissing(app)
         // VPN 每 5s 对一次：开启/关闭都写进应用内日志，界面横幅跟着变
         val vpn = gate.vpnActive()
         if (vpn != vpnActive) {
@@ -2142,6 +2154,12 @@ object AppCore {
 
     /** MainActivity 注入的申请相机权限入口：必须"带延续"，授权回调里继续原动作（接听/发起视频） */
     var cameraPermRequester: ((() -> Unit) -> Unit)? = null
+
+    /**
+     * MainActivity 注入的「本地网络」手动申请入口（Android 17+）：设置页与主界面常驻提示条共用。
+     * 启动说明只自动弹一次，之后不再自动弹；用户主动点提示时才走这里申请（永久拒绝会直接送到系统权限页）。
+     */
+    var lanPermRequester: (() -> Unit)? = null
 
 
     // ==================== 视频通话操作 ====================

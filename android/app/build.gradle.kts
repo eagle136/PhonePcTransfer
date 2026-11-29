@@ -48,12 +48,12 @@ android {
         applicationId = "com.phonepctransfer"
         minSdk = 28
         targetSdk = 37
-        // versionCode 走「major*10000 + minor*100 + patch」＝ 10213，保证严格递增
+        // versionCode 走「major*10000 + minor*100 + patch」＝ 10214，保证严格递增
         // （同签名覆盖安装认 versionCode，必须 ≥ 已装版本）。
-        // 2026-11-26 升版：对外 1.2.13，内部 10213（配对验证 + 传输效率 + 若干潜在 bug 修复）。
+        // 2026-11-29 升版：对外 1.2.14，内部 10214（本地网络权限只在 Android 17+ 申请，且只自动弹一次）。
         // CI 通过 -PppVersionName / -PppVersionCode 注入（取自 tag），保证每次 Release 的版本号单调递增。
-        versionCode = (project.findProperty("ppVersionCode") as String?)?.toInt() ?: 10213
-        versionName = (project.findProperty("ppVersionName") as String?) ?: "1.2.13"
+        versionCode = (project.findProperty("ppVersionCode") as String?)?.toInt() ?: 10214
+        versionName = (project.findProperty("ppVersionName") as String?) ?: "1.2.14"
 
         // 只保留中英文资源
         resourceConfigurations.addAll(listOf("zh", "zh-rCN", "zh-rTW", "en"))

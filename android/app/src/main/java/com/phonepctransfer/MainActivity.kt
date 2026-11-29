@@ -6,6 +6,7 @@ import android.app.NotificationManager
 import android.app.PendingIntent
 import android.content.Intent
 import android.content.pm.PackageManager
+import android.net.Uri
 import android.os.Build
 import android.os.Bundle
 import android.os.Process
@@ -42,7 +43,7 @@ class MainActivity : ComponentActivity() {
     // 冷启动对未授予且未永久跳过的项一项一弹（前往/取消/不需要），不给不拦启动；
     // 无障碍保活另走独立一问；本次刚授予本地网络/文件读取则队列走完后重启进程一次重建链路（见 [restartForPermissions]）。
 
-    /** 待询问队列（= BootPerms.list()，已授予与「不需要」的项在推进时跳过） */
+    /** 待询问队列（= BootPerms.list(this)，已授予、「不需要」以及自动问过一次的本地网络在推进时跳过） */
     private val bootQueue = mutableListOf<BootPerm>()
 
     /** 队列游标：指向「正在询问」的那一项 */
@@ -127,6 +128,38 @@ class MainActivity : ComponentActivity() {
             }
         }
 
+    /**
+     * 「本地网络」（Android 17/API 37+）手动申请：设置页与主界面常驻提示条共用。
+     * 自动引导只在首启弹一次（见 [askNextBootPerm]），这里只在用户主动点时触发系统弹框；
+     * 授权后旧 socket 不随权限变化，必须重启一次重建链路（与启动引导里的 rebuildOnGrant 同一口径）。
+     */
+    private var lanReqInFlight = false
+    private val lanPermLauncher =
+        registerForActivityResult(ActivityResultContracts.RequestPermission()) { granted ->
+            lanReqInFlight = false
+            // 不管结果如何，都算「已经问过一次」，之后冷启动不再自动弹
+            AppCore.prefs.lanPermPrompted = true
+            if (granted) {
+                AppCore.toast("已允许「本地网络」，正在重启应用以重建局域网连接")
+                restartForPermissions()
+                return@registerForActivityResult
+            }
+            // rationale=false = 系统已不再弹框（永久拒绝），直接送到本应用权限页，别让用户再点一次空弹
+            if (!shouldShowRequestPermissionRationale(Manifest.permission.ACCESS_LOCAL_NETWORK)) {
+                AppCore.toast("「本地网络」已被拒绝，请在系统设置 → 应用 → 权限 → 附近的设备 中允许")
+                runCatching {
+                    startActivity(
+                        Intent(
+                            Settings.ACTION_APPLICATION_DETAILS_SETTINGS,
+                            Uri.parse("package:$packageName")
+                        )
+                    )
+                }.onFailure { Log.w(TAG, "打开应用详情页失败: ${it.message}") }
+            } else {
+                AppCore.toast("未允许「本地网络」：系统会丢弃本机局域网数据包，扫不到也连不上设备；可点提示条再试")
+            }
+        }
+
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         // 显式开启 edge-to-edge（各版本行为一致），系统栏内边距由 ChatScreen 顶栏/底栏各自消费
@@ -172,6 +205,21 @@ class MainActivity : ComponentActivity() {
                 cameraPermLauncher.launch(Manifest.permission.CAMERA)
             }
         }
+        // 「本地网络」手动申请入口（设置页 / 主界面常驻提示条）：本机没有这条运行时权限 → 不申请，直接说明
+        AppCore.lanPermRequester = {
+            if (!BootPerms.lanPermissionAvailable(this)) {
+                AppCore.toast("当前系统没有「本地网络」权限，无需申请")
+            } else if (checkSelfPermission(Manifest.permission.ACCESS_LOCAL_NETWORK) ==
+                PackageManager.PERMISSION_GRANTED
+            ) {
+                AppCore.toast("「本地网络」已允许，无需再申请")
+            } else if (!lanReqInFlight) {
+                lanReqInFlight = true
+                lanPermLauncher.launch(Manifest.permission.ACCESS_LOCAL_NETWORK)
+            }
+        }
+        // 诊断一行：真机抓 logcat 时能直接看到「这条权限在不在、是不是运行时权限、授没授予、SDK 多少」
+        Log.i(TAG, "本地网络权限状态：${BootPerms.lanPermissionDebug(this)}")
         // 来电启动意图（须先于 setContent：showWhenLocked 越早越稳，接听动作还依赖相机申请入口已注册）
         applyCallIntent(intent)
         // 启动权限引导须先于 setContent，首帧才能画出当前那一问；
@@ -290,6 +338,7 @@ class MainActivity : ComponentActivity() {
         // 两个权限申请 lambda 捕获了本 Activity 却被 AppCore 单例长期持有：销毁时主动断开，防调用已死 Activity 的 launcher
         AppCore.recordPermRequester = null
         AppCore.cameraPermRequester = null
+        AppCore.lanPermRequester = null
     }
 
     /** 前台服务常驻拉起（启动点都在前台生命周期，满足 startForeground 校验） */
@@ -336,7 +385,7 @@ class MainActivity : ComponentActivity() {
     /** 冷启动入口：建待问队列并从第一项开始一项一弹（只弹说明，申请等用户点「前往」） */
     private fun startBootPermAsks() {
         bootQueue.clear()
-        bootQueue += BootPerms.list()
+        bootQueue += BootPerms.list(this)
         bootIdx = 0
         askNextBootPerm()
     }
@@ -349,6 +398,16 @@ class MainActivity : ComponentActivity() {
             if (BootPerms.granted(this, p) || p.id in never) {
                 bootIdx++
                 continue
+            }
+            // 「本地网络」只自动弹一次：用户在首启拒绝/取消过，后面每次冷启动都不再拿同一张说明弹窗糊脸
+            //（Android 17 的系统还有「拒绝次数重置」策略，不自己收口就会被反复弹；之后走主界面常驻提示条或设置页手动申请）
+            if (p.id == BootPerms.ID_LAN) {
+                if (AppCore.prefs.lanPermPrompted) {
+                    bootIdx++
+                    continue
+                }
+                // 先记「已自动问过」再弹：哪怕用户点「前往」后立刻断网/杀进程，也不会下一次又弹一遍
+                AppCore.prefs.lanPermPrompted = true
             }
             bootAskItem.value = p
             return
@@ -441,13 +500,15 @@ class MainActivity : ComponentActivity() {
 
     /** 权限没给不拦使用，只 toast 提醒受影响的功能（锁屏来电实际靠「显示悬浮窗」而非全屏意图） */
     private fun remindMissingPerms() {
-        // 本地网络（API 36+）没给 = 一台设备都连不上，优先级高于下面两条「功能受限」的提醒
-        val lan = BootPerms.list().firstOrNull { it.id == BootPerms.ID_LAN }
+        val perms = BootPerms.list(this)
+        // 本地网络（Android 17+）没给 = 一台设备都连不上：这里**不再每次启动 toast**（旧实现每次冷启动都弹一次，就是「一直弹」），
+        // 改为主界面常驻可点提示条（AppCore.lanPermMissing）+ 设置页手动入口，只记一行日志。
+        val lan = perms.firstOrNull { it.id == BootPerms.ID_LAN }
         if (lan != null && !BootPerms.granted(this, lan)) {
-            AppCore.toast("未允许「本地网络」，系统会丢弃本机的局域网数据包：扫不到设备、也连不上任何设备")
+            Log.i(TAG, "未允许「本地网络」：局域网数据包会被系统丢弃（可从主界面提示条或设置页申请）")
         }
         // 文件读取没给 = 选不了要发送的文件（本地网络上面单独说过，这里不重复）
-        val noFile = BootPerms.list().filter {
+        val noFile = perms.filter {
             it.id != BootPerms.ID_LAN && it.id in BootPerms.rebuildOnGrant &&
                 !BootPerms.granted(this, it)
         }

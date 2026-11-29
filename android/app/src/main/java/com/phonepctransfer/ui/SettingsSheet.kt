@@ -3,6 +3,8 @@ package com.phonepctransfer.ui
 import com.phonepctransfer.call.*
 import android.content.Context
 import android.content.Intent
+import android.Manifest
+import android.content.pm.PackageManager
 import android.net.Uri
 import android.os.Build
 import android.os.Environment
@@ -32,6 +34,7 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.unit.dp
 import com.phonepctransfer.AppCore
+import com.phonepctransfer.util.BootPerms
 import com.phonepctransfer.util.ClipCaptureService
 import com.phonepctransfer.util.LocalFs
 
@@ -132,11 +135,14 @@ fun SettingsDialog(onDismiss: () -> Unit) {
                 HorizontalDivider()
                 A11yRow()
                 BatteryRow()
+                LanPermRow()
 
                 // 某一问上点「不需要」会把那一项永久关掉；这里留一个总反悔入口，
                 // 否则「显示悬浮窗 / 全屏通知」这类只能手动开的权限就再没有任何引导路径了。
                 TextButton(onClick = {
                     AppCore.prefs.permNeverAsk = emptySet()
+                    // 「本地网络」的「只自动弹一次」标记一并清掉，下次启动才会重新自动问一遍
+                    AppCore.prefs.lanPermPrompted = false
                     AppCore.toast("下次启动时会逐项重新询问权限与后台保活")
                 }) { Text("重新开启启动权限与保活询问") }
 
@@ -284,6 +290,46 @@ private fun BatteryRow() {
                 text = if (ignoring) "电池优化白名单：已加入（点此管理）"
                 else "去加入电池优化白名单（息屏保活）",
                 modifier = Modifier.padding(start = if (ignoring) 5.dp else 0.dp)
+            )
+        }
+    }
+}
+
+/**
+ * 「本地网络」权限（**仅 Android 17/API 37+**）：局域网直连的硬前提。
+ * 启动说明只自动弹一次，用户拒绝后不再反复弹；这里给一个手动入口 ——
+ * 未允许 → 点一下重新申请（永久拒绝会被 MainActivity 直接送到系统应用详情页）；
+ * 已允许 → 只显示状态，点了给一句提示，避免用户误以为还要再点。
+ * 从系统设置页返回时按 ON_RESUME 自动刷新（与 [A11yRow]/[BatteryRow] 同一套写法）。
+ */
+@Composable
+private fun LanPermRow() {
+    val ctx = LocalContext.current
+    // 不看版本号，直接看本机是否真的有这条运行时权限（部分 ROM 在 Android 16 上就回移了它）
+    if (!BootPerms.lanPermissionAvailable(ctx)) return
+    val owner = ctx as? androidx.lifecycle.LifecycleOwner
+    fun nowGranted(): Boolean =
+        ctx.checkSelfPermission(Manifest.permission.ACCESS_LOCAL_NETWORK) ==
+            PackageManager.PERMISSION_GRANTED
+    var granted by remember { mutableStateOf(nowGranted()) }
+    androidx.compose.runtime.DisposableEffect(owner) {
+        val obs = androidx.lifecycle.LifecycleEventObserver { _, e ->
+            if (e == androidx.lifecycle.Lifecycle.Event.ON_RESUME) granted = nowGranted()
+        }
+        owner?.lifecycle?.addObserver(obs)
+        onDispose { owner?.lifecycle?.removeObserver(obs) }
+    }
+    Text(
+        "本地网络（Android 17+）：不允许时系统直接丢弃局域网数据包，扫不到也连不上任何设备。启动时只提示一次，之后可在这里手动允许。",
+        style = MaterialTheme.typography.bodySmall
+    )
+    TextButton(onClick = { AppCore.lanPermRequester?.invoke() }) {
+        Row(verticalAlignment = Alignment.CenterVertically) {
+            if (granted) GlyphIcon(Glyph.CHECK, size = 14.dp)
+            Text(
+                text = if (granted) "本地网络权限：已允许"
+                else "允许「本地网络」权限（扫不到设备时点这里）",
+                modifier = Modifier.padding(start = if (granted) 5.dp else 0.dp)
             )
         }
     }
