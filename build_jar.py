@@ -2,7 +2,7 @@
 # -*- coding: utf-8 -*-
 """PhonePcTransfer PC jar 打包：javac 编译 + 自包含可运行 jar。
 
-版本号统一来自项目根目录的 var 文件（改完 var 直接跑本脚本，不再传版本参数）。
+版本号统一来自项目根目录的 var.ini 文件（改完 var.ini 直接跑本脚本，不再传版本参数）。
 
 用法（在项目根目录执行）：
     py build_jar.py
@@ -44,10 +44,10 @@ def fail(msg: str) -> None:
 
 
 def read_version() -> tuple[str, int]:
-    """从 var 读取版本号，返回 (versionName, versionCode)。"""
-    var = ROOT / "var"
+    """从 var.ini 读取版本号，返回 (versionName, versionCode)。"""
+    var = ROOT / "var.ini"
     if not var.is_file():
-        fail(f"找不到版本文件: {var}（请新建内容为 VERSION=x.y.z 的 var 文件）")
+        fail(f"找不到版本文件: {var}（请新建内容为 VERSION=x.y.z 的 var.ini 文件）")
 
     values: dict[str, str] = {}
     for raw in var.read_text(encoding="utf-8-sig", errors="replace").splitlines():
@@ -63,7 +63,7 @@ def read_version() -> tuple[str, int]:
     version = values.get("VERSION", "")
     m = re.fullmatch(r"(\d+)\.(\d+)\.(\d+)", version)
     if not m:
-        fail(f"var 里的版本号必须形如 主.次.补，当前读到: '{version}'")
+        fail(f"var.ini 里的版本号必须形如 主.次.补，当前读到: '{version}'")
     major, minor, patch = (int(g) for g in m.groups())
     if minor > 99 or patch > 99:
         fail("次版本号/补丁号不能超过 99（Android versionCode 按 主*10000+次*100+补丁 编码）")
@@ -71,7 +71,7 @@ def read_version() -> tuple[str, int]:
     explicit = values.get("VERSION_CODE", "")
     if explicit:
         if not explicit.isdigit():
-            fail(f"var 里的 VERSION_CODE 必须是整数，当前: '{explicit}'")
+            fail(f"var.ini 里的 VERSION_CODE 必须是整数，当前: '{explicit}'")
         code = int(explicit)
     else:
         code = major * 10000 + minor * 100 + patch
@@ -126,7 +126,7 @@ def main() -> int:
         pass
 
     version, code = read_version()
-    log(f"[i] 版本号来自 var: {version}（Android versionCode={code}）")
+    log(f"[i] 版本号来自 var.ini: {version}（Android versionCode={code}）")
 
     jdk = find_jdk()
     if jdk is None:

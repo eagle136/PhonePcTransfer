@@ -2,9 +2,9 @@
 # -*- coding: utf-8 -*-
 """PhonePcTransfer Android APK 打包（Gradle assembleRelease / R8）。
 
-版本号统一来自项目根目录的 var 文件：
-    - versionName  = var 里的 VERSION
-    - versionCode  = 主*10000 + 次*100 + 补丁（或用 var 里的 VERSION_CODE 覆盖）
+版本号统一来自项目根目录的 var.ini 文件：
+    - versionName  = var.ini 里的 VERSION
+    - versionCode  = 主*10000 + 次*100 + 补丁（或用 var.ini 里的 VERSION_CODE 覆盖）
 
 用法（在项目根目录执行）：
     py build_apk.py            默认 R8 release
@@ -96,6 +96,27 @@ def recycle_dir(path: Path) -> None:
         log(f"[WARN] 移入回收站失败（{exc}），请手动处理：{path}")
 
 
+def kill_java_procs() -> None:
+    """构建收尾把 java.exe 全部结束掉，释放内存。
+
+    Gradle daemon 与 Kotlin compile daemon 构建结束后仍常驻，单个能吃到 ~3.5GB 且从不释放，
+    多次打包还会叠加；这里在 finally 里无条件 taskkill /F /IM java.exe，把这块内存还回去。
+    （Android Studio 主进程是 studio64.exe，不受影响。）"""
+    if os.name != "nt":
+        return
+    try:
+        proc = subprocess.run(
+            ["taskkill", "/F", "/IM", "java.exe", "/T"],
+            capture_output=True, text=True, errors="replace",
+        )
+        if proc.returncode == 0:
+            log("[i] 已结束 java.exe（Gradle/Kotlin daemon），释放常驻内存")
+        else:
+            log("[i] 没有需要结束的 java.exe")
+    except Exception as exc:  # noqa: BLE001
+        log(f"[WARN] 结束 java.exe 失败: {exc}")
+
+
 def prepare_temp_dir() -> Path:
     """每次打包重建 temp：上一次残留的整目录先移入回收站，不逐文件删除。"""
     if TEMP_DIR.exists():
@@ -105,10 +126,10 @@ def prepare_temp_dir() -> Path:
 
 
 def read_version() -> tuple[str, int]:
-    """从 var 读取版本号，返回 (versionName, versionCode)。"""
-    var = ROOT / "var"
+    """从 var.ini 读取版本号，返回 (versionName, versionCode)。"""
+    var = ROOT / "var.ini"
     if not var.is_file():
-        fail(f"找不到版本文件: {var}（请新建内容为 VERSION=x.y.z 的 var 文件）")
+        fail(f"找不到版本文件: {var}（请新建内容为 VERSION=x.y.z 的 var.ini 文件）")
 
     values: dict[str, str] = {}
     for raw in var.read_text(encoding="utf-8-sig", errors="replace").splitlines():
@@ -124,7 +145,7 @@ def read_version() -> tuple[str, int]:
     version = values.get("VERSION", "")
     m = re.fullmatch(r"(\d+)\.(\d+)\.(\d+)", version)
     if not m:
-        fail(f"var 里的版本号必须形如 主.次.补，当前读到: '{version}'")
+        fail(f"var.ini 里的版本号必须形如 主.次.补，当前读到: '{version}'")
     major, minor, patch = (int(g) for g in m.groups())
     if minor > 99 or patch > 99:
         fail("次版本号/补丁号不能超过 99（versionCode 按 主*10000+次*100+补丁 编码）")
@@ -132,7 +153,7 @@ def read_version() -> tuple[str, int]:
     explicit = values.get("VERSION_CODE", "")
     if explicit:
         if not explicit.isdigit():
-            fail(f"var 里的 VERSION_CODE 必须是整数，当前: '{explicit}'")
+            fail(f"var.ini 里的 VERSION_CODE 必须是整数，当前: '{explicit}'")
         code = int(explicit)
     else:
         code = major * 10000 + minor * 100 + patch
@@ -386,7 +407,7 @@ def main() -> int:
         pass
 
     version, code = read_version()
-    log(f"[i] 版本号来自 var: {version}（versionCode={code}）")
+    log(f"[i] 版本号来自 var.ini: {version}（versionCode={code}）")
 
     if not (ANDROID / "gradlew.bat").is_file():
         fail(f"找不到 {ANDROID / 'gradlew.bat'}")
@@ -492,6 +513,7 @@ def main() -> int:
         log(f'     安装: adb install -r "{target}"')
         return 0
     finally:
+        kill_java_procs()
         recycle_dir(temp_dir)
 
 

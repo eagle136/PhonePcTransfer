@@ -79,6 +79,7 @@ import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.unit.sp
 // 注意:`TextUnit.isSp`是TextUnit的成员属性(不是顶层扩展)→不要写import,写了会Unresolved reference
 import androidx.compose.ui.viewinterop.AndroidView
@@ -1261,6 +1262,16 @@ private fun InputBar(compact: Boolean, onPickFile: () -> Unit, onPickFolder: () 
     var attachOpen by remember { mutableStateOf(false) }
     // 视频画质选择框开关（菜单里点「视频通话」先选画质，再发起）
     var videoPickOpen by remember { mutableStateOf(false) }
+    // 占位文案与“+”菜单抽成局部 slot：紧凑态的自定义 decorationBox 与非紧凑态的默认参数共用同一份，避免两处复制
+    // 占位文案：紧凑态可见带只有 16dp（行高被压到 16sp），占位默认行高 24sp 会被上下裁掉，
+    // 故占位也 copy 一份 lineHeight=16.sp 的行高，与输入文字同带、不裁字
+    val placeSlot: @Composable () -> Unit = {
+        Text(
+            "输入内容",
+            maxLines = 1,
+            style = MaterialTheme.typography.bodyLarge.copy(fontSize = 18.sp)
+        )
+    }
     // 垂直内边距:列表展开(compact)时收成3dp——配合下面"输入框40dp最小高+发送钮36dp",整条输入区从72dp压到约46dp,给被列表占掉半屏的聊天区多让出一行多的高度
     Column(
         modifier = Modifier
@@ -1278,73 +1289,48 @@ private fun InputBar(compact: Boolean, onPickFile: () -> Unit, onPickFolder: () 
             modifier = Modifier.fillMaxWidth(),
             verticalAlignment = Alignment.Bottom
         ) {
-            OutlinedTextField(
-                value = AppCore.inputText,
-                onValueChange = { AppCore.inputText = it },
-                // 高度:列表展开时整体压低——输入框56dp(Material默认)→40dp;这一行高度取最高的子项,紧凑态落在40dp。
-                // 必须用height(40.dp)(固定约束)而不是heightIn(min=40.dp):OutlinedTextField的最小高由defaultMinSize(minHeight=MinHeight)施加,
-                // 而它只在constraints.minHeight==0时才兜底,heightIn(min=40)只是把minHeight从0抬到40dp,等于把门打开⇒56dp照样生效(真机实测)。
-                // 固定高度下内部defaultMinSize写下的56dp minHeight会被外层约束夹回40dp;内容都不超过40dp,不会裁字
-                modifier = Modifier
-                    .weight(1f)
-                    .then(if (compact) Modifier.height(40.dp) else Modifier),
-                // 占位文案:左侧列表展开时不给(列表占掉半屏、输入框只剩约125dp文本宽,写了就折行把输入框顶高);另外文案本身也必须短("输入内容"而不是长句)
-                placeholder = { if (!compact) Text("输入内容") },
-                // 行数上限:完整聊天页5行;列表展开时只给1行。
-                // 超出部分由TextField内部滚动承载——手指在框内上下拖动即可看全文,光标移动时也会自动滚到可见处(Compose CoreTextField内建,无需自己加scroll)
-                maxLines = if (compact) 1 else 5,
-                keyboardOptions = KeyboardOptions(imeAction = ImeAction.Send),
-                keyboardActions = KeyboardActions(onSend = { AppCore.sendText() }),
-                // 点击即把光标放到点到的位置:这是Compose TextField的原生行为(内部按点击的x/y反算字符偏移)。
-                // 注意别在外面套pointerInput/detectTapGestures去消费事件,否则光标会永远落在末尾(这条框所在的行没有别的点击处理,安全)。
-                // 输入框内右侧"+":原地展开 发送文件/发送文件夹/语音通话/视频通话
-                trailingIcon = {
-                    Box {
-                        TextButton(
-                            onClick = { attachOpen = !attachOpen },
-                            // 紧凑态把"+"收成40×36:TextButton自带48dp最小触摸尺寸,不压下去它会把整行反顶到48dp(那一行的实际高度取最高的子项),压缩就白做了;
-                            // Modifier.size给的是固定约束,而minimumInteractiveComponentSize内部是constraints.constrain(...),会被固定约束夹住⇒这次撑不高
-                            modifier = if (compact) Modifier.size(width = 40.dp, height = 36.dp) else Modifier,
-                            contentPadding = PaddingValues(horizontal = 8.dp)
-                        ) {
-                            Text("+", style = MaterialTheme.typography.headlineSmall)
-                        }
-                        DropdownMenu(
-                            expanded = attachOpen,
-                            onDismissRequest = { attachOpen = false }
-                        ) {
-                            // 四项各配一枚图标(ic_file/ic_folder/ic_call/ic_videocam,都是24dp网格的Material轮廓,由Icon统一取LocalContentColor着色,深/浅色主题都自动跟)——纯文字的四行菜单在深色底上很难一眼分开
-                            // 两项都开应用内的文件浏览器(不再用系统选择器):长按文件多选、长按文件夹即选整个文件夹,选完点底部"发送"
-                            DropdownMenuItem(
-                                text = { Text("发送文件") },
-                                leadingIcon = { MenuIcon(R.drawable.ic_file) },
-                                onClick = { attachOpen = false; onPickFile() }
-                            )
-                            DropdownMenuItem(
-                                text = { Text("发送文件夹") },
-                                leadingIcon = { MenuIcon(R.drawable.ic_folder) },
-                                onClick = { attachOpen = false; onPickFolder() }
-                            )
-                            // 语音通话=原来的"通话"按钮(本轮并进菜单)
-                            DropdownMenuItem(
-                                text = { Text("语音通话") },
-                                leadingIcon = { MenuIcon(R.drawable.ic_call) },
-                                onClick = { attachOpen = false; AppCore.startCall() }
-                            )
-                            // 视频通话=原来的"视频"按钮,仍先弹画质选择框(流畅480P/标清720P/高清1080P/2M/超清1080P/5M),选完才发起;
-                            // 该档位是本次通话的上限:网络变差会自动逐级降档,恢复后升回但不越此档
-                            DropdownMenuItem(
-                                text = { Text("视频通话") },
-                                leadingIcon = { MenuIcon(R.drawable.ic_videocam) },
-                                onClick = { attachOpen = false; videoPickOpen = true }
-                            )
-                        }
-                    }
+            // 输入框+“+”包进一个 Box:“+”不再走 trailingIcon(它在框内占宽、首帧测量易把文字区挤窄),
+            // 改为叠在框右端的 overlay;trailingIcon 只留一个钉死 36×32 的空 Box 做等宽预留,
+            // 文字区 = 框宽 - 36 - 内边距,恒定且宽。
+            Box(modifier = Modifier.weight(1f)) {
+                OutlinedTextField(
+                    value = AppCore.inputText,
+                    onValueChange = { AppCore.inputText = it },
+                    // 高度:不再写死。OutlinedTextField 内部文字自带上下内边距(合计约 32dp,外部去不掉),
+                    // 可见带 = 高 - 32;任何小于默认 56dp 的固定高都会把 18sp 的字裁掉(真机多轮实测)。
+                    // 现两种形态都交给 Material 默认最小高 56dp(带 24dp ≥ 18sp 行高),字完整不裁、宽度仍跟随框;
+                    // 紧凑态的压矮改由 maxLines=1 与发送钮高度承担。字号统一比默认大 2 号(18sp)。
+                    modifier = Modifier.fillMaxWidth(),
+                    textStyle = TextStyle(fontSize = 18.sp),
+                    // 占位文案:两种形态都给(列表展开时框宽仍约129dp,"输入内容"约64dp宽不会折行顶高)
+                    placeholder = placeSlot,
+                    // 行数上限:两种形态都给 5 行。之前紧凑态强制 1 行,框宽不够时溢出的字直接被隐藏
+                    // (真机现象:4 字只露 1 字);改允许折行后,宽不够就换行,字全部可见。
+                    maxLines = 5,
+                    keyboardOptions = KeyboardOptions(imeAction = ImeAction.Send),
+                    keyboardActions = KeyboardActions(onSend = { AppCore.sendText() }),
+                    // 等宽预留:钉死 36×32 的空 Box,让 overlay 的“+”正好盖在上面,文字不钻到它底下
+                    trailingIcon = { Box(Modifier.size(width = 36.dp, height = 32.dp)) }
+                )
+                Box(
+                    modifier = Modifier
+                        .align(Alignment.CenterEnd)
+                        .size(width = 36.dp, height = 32.dp)
+                ) {
+                    InputBarPlusButton(onToggle = { attachOpen = !attachOpen })
                 }
-            )
+            }
             Spacer(Modifier.width(8.dp))
             SendButton(compact = compact) { AppCore.sendText() }
         }
+        // “+”菜单挂在 Column 上(popup 位置与锚点无关),不再跟按钮同在一个 Box
+        InputBarPlusMenu(
+            attachOpen = attachOpen,
+            onClose = { attachOpen = false },
+            onPickFile = onPickFile,
+            onPickFolder = onPickFolder,
+            onVideo = { videoPickOpen = true }
+        )
         // 画质选择框挂在Column上(不再挂在某枚按钮上——那两枚按钮已经不在界面里了)。
         // 兼容硬闸门不在这里——Link.sendVideoTo()与CallManager.startOutgoing()都会在发帧前查对端hello.vid,老端绝不会收到0x03。
         // "视频通话"菜单项不做置灰:之前peerSupportsVideo()读的是link的普通集合(非Compose状态),连接路径不触发重组⇒按钮永久灰死(实测:手机互打按不出视频通话);
@@ -1358,6 +1344,62 @@ private fun InputBar(compact: Boolean, onPickFile: () -> Unit, onPickFolder: () 
                 }
             )
         }
+    }
+}
+
+/** “+”按钮本体(只含按钮，不含菜单)：作为 trailingIcon 时必须在框内占宽，
+ *  钉死 36×32 + 零内边距，预留宽恒定；菜单 DropdownMenu 抽到 [InputBar] 里挂，
+ *  不再跟按钮同在一个 Box——否则收起态 DropdownMenu 仍参与测量、把 trailing 宽撑大，
+ *  文字区被挤到 ~1 字，开合一次菜单才恢复（真机现象）。 */
+@Composable
+private fun InputBarPlusButton(onToggle: () -> Unit) {
+    TextButton(
+        onClick = onToggle,
+        modifier = Modifier.size(width = 36.dp, height = 32.dp),
+        contentPadding = PaddingValues(0.dp)
+    ) {
+        Text("+", style = MaterialTheme.typography.headlineSmall)
+    }
+}
+
+/** “+”展开的菜单项(挂在 [InputBar] 的 Column 上，popup 位置与锚点无关) */
+@Composable
+private fun InputBarPlusMenu(
+    attachOpen: Boolean,
+    onClose: () -> Unit,
+    onPickFile: () -> Unit,
+    onPickFolder: () -> Unit,
+    onVideo: () -> Unit
+) {
+    DropdownMenu(
+        expanded = attachOpen,
+        onDismissRequest = onClose
+    ) {
+                            // 四项各配一枚图标(ic_file/ic_folder/ic_call/ic_videocam,都是24dp网格的Material轮廓,由Icon统一取LocalContentColor着色,深/浅色主题都自动跟)——纯文字的四行菜单在深色底上很难一眼分开
+                            // 两项都开应用内的文件浏览器(不再用系统选择器):长按文件多选、长按文件夹即选整个文件夹,选完点底部"发送"
+                            DropdownMenuItem(
+                                text = { Text("发送文件") },
+                                leadingIcon = { MenuIcon(R.drawable.ic_file) },
+                                onClick = { onClose(); onPickFile() }
+                            )
+                            DropdownMenuItem(
+                                text = { Text("发送文件夹") },
+                                leadingIcon = { MenuIcon(R.drawable.ic_folder) },
+                                onClick = { onClose(); onPickFolder() }
+                            )
+                            // 语音通话=原来的"通话"按钮(本轮并进菜单)
+                            DropdownMenuItem(
+                                text = { Text("语音通话") },
+                                leadingIcon = { MenuIcon(R.drawable.ic_call) },
+                                onClick = { onClose(); AppCore.startCall() }
+                            )
+                            // 视频通话=原来的"视频"按钮,仍先弹画质选择框(流畅480P/标清720P/高清1080P/2M/超清1080P/5M),选完才发起;
+                            // 该档位是本次通话的上限:网络变差会自动逐级降档,恢复后升回但不越此档
+                            DropdownMenuItem(
+                                text = { Text("视频通话") },
+                                leadingIcon = { MenuIcon(R.drawable.ic_videocam) },
+                                onClick = { onClose(); onVideo() }
+                            )
     }
 }
 

@@ -59,6 +59,7 @@
 # ---- local backup helper ----
 /备 份 代 码.bat
 /备份代码.bat
+/在当前目录启动pi.bat
 /代 码 备 份
 
 # ---- personal work notes (dev logs / fix checklists / acceptance scripts) ----
