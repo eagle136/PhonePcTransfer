@@ -3,7 +3,7 @@ package com.phonepctransfer.util
 import java.util.concurrent.atomic.AtomicLong
 
 // ==================================================================
-// 通话计数器——M1/M2/M3/M8/M10 判据载体；与 PC 端 `pc/CallCounters.java` 同名同序（19 条），
+// 通话计数器——M1/M2/M3/M8/M10 判据载体；与 PC 端 `pc/CallCounters.java` 同名同序（20 条），
 // 改一处必须同时改两处；顺序 = 下方声明顺序 = 打印顺序（口径见各条声明处 javadoc）：
 //   1–13 基础：audioDroppedByLock（文件传输抢占通道丢，M3 恒 0）/ audioDroppedByAge（入队前超龄 >200ms，与视频分开计）/
 //     audioMutedByBacklog（「静音+清到最新」次数）/ audioPlcUsed（Opus PLC 补帧）/ videoDroppedByAge（M2 主要证据）/
@@ -43,7 +43,7 @@ object CallCounters {
         }
     }
 
-    // ==================== 19 个计数器（与 PC 端 CallCounters.java **逐条同序**：1–13 基础、
+    // ==================== 20 个计数器（与 PC 端 CallCounters.java **逐条同序**：1–13 基础、
     //                        14–16 收端视频取证三条、17 迟到音频、18–19 音频水位与采集短读） ====================
 
     val audioDroppedByLock = Counter("audioDroppedByLock")
@@ -82,13 +82,22 @@ object CallCounters {
      */
     val audioShortReadFrames = Counter("audioShortReadFrames")
 
+    /**
+     * （接收侧）：媒体 UDP 报的**源地址不符**被准入丢掉的数量（任何类型都算，声/画/ctrl 一起）。
+     * 2026-12-15 起才有：多地址设备（UDP 源 ≠ 会话地址）会把对方整通音频丢光且**一帧都不进**各接收计数，
+     * 当时这条通道完全静默、现场判不出原因。挂断时这一条只要不为 0，就去看日志里
+     * `[媒体目标]` 那两行（probe 认证学地址 / 仍在丢包）。
+     */
+    val mediaDroppedBySource = Counter("mediaDroppedBySource")
+
     /** 打印顺序 = 上面的声明顺序；引用的是对象本身，改名不会错位 */
     private val all = arrayOf(
         audioDroppedByLock, audioDroppedByAge, audioMutedByBacklog, audioPlcUsed,
         videoDroppedByAge, videoDroppedByGate, videoReassembleFail, keyframeReq,
         windowStall, fbLost, ctrlOwnerViolation, ctrlResent, mediaSuspectedBlocked,
         videoSliceMissing, videoSliceLate, videoKeyframeLost,
-        audioDroppedByLateSeq, audioTrimmedByBacklog, audioShortReadFrames
+        audioDroppedByLateSeq, audioTrimmedByBacklog, audioShortReadFrames,
+        mediaDroppedBySource
     )
 
     /**
@@ -100,7 +109,7 @@ object CallCounters {
     }
 
     /**
-     * 唯一打印点：挂断时打一行，17 个名字全部出现（含值为 0 的）——「缺行就是没接上」，不许省略 0 值项；
+     * 唯一打印点：挂断时打一行，20 个名字全部出现（含值为 0 的）——「缺行就是没接上」，不许省略 0 值项；
      * 打印走调用方给的 sink（不在 util 里依赖 AppCore，与 SegMeter 同一做法）。
      */
     fun logSummary(printer: (String) -> Unit) {

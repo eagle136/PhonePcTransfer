@@ -576,8 +576,12 @@ public final class AvTransport {
     private volatile String peerMsid = "";
     /** 对端自报"当前第几轮"(同轮两份call_media带同一个数);不作连通性判据,只进日志 */
     private volatile int peerTierOrdinal = -1;
-    /** 实际发送目标=最近收包源地址:端口;唯一写入点notePeerSource */
+    /** 实际发送目标=最近收包源地址:端口;唯一写入点adoptPeerSource */
     private volatile java.net.InetSocketAddress peerMediaTarget;
+    /** 源地址不符被丢的包数(1行/秒日志用);口径=本次通话,stop()清零 */
+    private final java.util.concurrent.atomic.AtomicLong srcRejectCount =
+            new java.util.concurrent.atomic.AtomicLong();
+    private long lastSrcRejectLogAt;
     /** 定档时序被叫停(挂断/取消/呼叫失败/stop);probe循环每步查 */
     private volatile boolean negotiationStopped;
     /** ⑥五档全不通⇒落带内(明示降级);上层降级提示与聚合恒关读它 */
@@ -944,7 +948,7 @@ public final class AvTransport {
         }
     }
 
-    /** reader线程:收boundUdp数据报按类型分发;收到任何媒体包都notePeerSource */
+    /** reader线程:收boundUdp数据报按类型分发;收到任何媒体包都计 notePeerMediaPacket */
     private void avRecvLoop() {
         byte[] rx = new byte[DG_MAX_REPORT];
         java.net.DatagramPacket p = new java.net.DatagramPacket(rx, rx.length);
@@ -966,11 +970,13 @@ public final class AvTransport {
             }
             long now = System.currentTimeMillis();
             java.net.SocketAddress from = p.getSocketAddress();
-            // S28：只接受通话对端的源地址——定档后不再让任意主机的"合法格式"媒体包进来播放/改目标
-            if (!spec.peerIp.isEmpty() && !sameHost(hostOf(from), spec.peerIp)) {
+            // S28：只接受通话对端的源地址——定档后不再让任意主机的"合法格式"媒体包进来播放/改目标。
+            // 判据统一走 admitMediaSource：会话地址 **或** 已由带 msid 的 probe 认证学到的实测源
+            // （多地址设备必需：UDP 源地址不等于 invite/accept 里那个地址时，只按前者判会把对方整通音频丢光）。
+            if (!admitMediaSource(from)) {
+                countSrcReject(from);
                 continue;
             }
-            notePeerSource(from);
             notePeerMediaPacket();
             Protocol.Datagram dg;
             try {
@@ -1041,8 +1047,10 @@ public final class AvTransport {
                 return false;   // socket 被 stop() 关掉 / 收包异常：本档按不通处理，不上抛
             }
             if (isPeerProbe(rx, p.getLength())) {
-                // 唯一的媒体面收包点⇒发送目标只在这里按实测源更新
-                notePeerSource(p.getSocketAddress());
+                // 唯一的媒体面收包点⇒发送目标只在这里按实测源更新。
+                // probe 正文是本通对端的随机 UUID(msid)：收到它即证明"这条包确实来自那台设备"，
+                // 所以多地址设备（UDP 源地址 ≠ 会话地址）也照学——不学就只会"发得出去、收不回来"。
+                adoptPeerSource(p.getSocketAddress());
                 notePeerMediaPacket();   // 同一个收包点，收包计数与"最后一包到达时刻"也在这里进
                 return true;
             }
@@ -1093,15 +1101,55 @@ public final class AvTransport {
         qCtrl.add(rep);
     }
 
-    /** 媒体面发送目标的唯一写入点;只许在"收到对端媒体包"处调;源变才打日志 */
-    private void notePeerSource(java.net.SocketAddress from) {
-        if (!(from instanceof java.net.InetSocketAddress a) || a.getAddress() == null) {
+    /**
+     * 媒体面源准入（S28 的**唯一**判据，收包处只调它）。两条任一成立即放行：
+     *
+     *  ① 源地址 = 通话对端地址（老口径，绝大多数情况走这条）；
+     *  ② 源 (IP:port) = 本轮由**带 msid 的 probe** 认证后学到的 {@link #peerMediaTarget}。
+     *
+     * 为什么必须有 ②：一台设备可以有多个全局地址（Windows 临时/随机 IPv6、安卓 IPv6 隐私地址），
+     * UDP 套接字通配 bind 后由内核逐包选源地址，**完全可能不等于 invite/accept 里那个地址**
+     * （2026-12-15 现场：对端从 …:e5bd 发、期望 …:2eec，三通里两通"对方一句话也听不到"）。
+     * ② 并不放松安全性：probe 正文是对端本通的随机 UUID（msid），别人猜不出来；学到的是**精确 ip:port**，
+     * 而不是"同网段一律放行"。
+     */
+    private boolean admitMediaSource(java.net.SocketAddress from) {
+        if (spec.peerIp.isEmpty()) {
+            return true;   // 还没拿到对端地址（未定档/带内）：沿用老行为
+        }
+        if (sameHost(hostOf(from), spec.peerIp)) {
+            return true;
+        }
+        java.net.InetSocketAddress t = peerMediaTarget;
+        return t != null && t.equals(from);
+    }
+
+    /**
+     * 源地址不符：计数 +（<=1 行/秒）日志。
+     * 原先是**完全静默**的 continue ⇒ 现场分不清"对端一包没发"和"到了被本端拒掉"，这一整类故障没法取证。
+     */
+    private void countSrcReject(java.net.SocketAddress from) {
+        CallCounters.get().mediaDroppedBySource.inc();
+        srcRejectCount.incrementAndGet();
+        long now = System.currentTimeMillis();
+        if (now - lastSrcRejectLogAt < 1000L) {
             return;
         }
-        // S28：源 IP 必须等于通话对端——UDP 源地址可伪造，不能凭一个包就把后续媒体目标改写过去
-        if (!spec.peerIp.isEmpty() && !sameHost(a.getAddress().getHostAddress(), spec.peerIp)) {
-            Log.w("[媒体目标] 拒绝非对端源 " + a.getAddress().getHostAddress() + ":" + a.getPort()
-                    + "（期望 " + spec.peerIp + "），忽略该包");
+        lastSrcRejectLogAt = now;
+        java.net.InetSocketAddress t = peerMediaTarget;
+        Log.w("[媒体目标] 源地址不符丢弃 " + srcRejectCount.getAndSet(0) + " 包（最近源 "
+                + hostOf(from) + "，期望 " + spec.peerIp
+                + " 或已学到的实测源 " + (t == null ? "（未学到）" : t.toString()) + "）");
+    }
+
+    /**
+     * 用**probe 的实测源**更新媒体发送目标（probe 已由 msid 认证，见 {@link #isPeerProbe}）。
+     *
+     * 与"凭任意一个包就改目标"的区别：这里只在探针校验通过后调用，所以伪造包改不了目标（S28 保留原意）。
+     * 源与话地址不同时**必须打日志**——那一行就是"多地址设备"的唯一实证。
+     */
+    private void adoptPeerSource(java.net.SocketAddress from) {
+        if (!(from instanceof java.net.InetSocketAddress a) || a.getAddress() == null) {
             return;
         }
         java.net.InetSocketAddress old = peerMediaTarget;
@@ -1109,8 +1157,14 @@ public final class AvTransport {
             return;   // 源没变 ⇒ 不写、不打日志
         }
         peerMediaTarget = a;
+        String h = a.getAddress().getHostAddress();
+        if (!sameHost(h, spec.peerIp)) {
+            Log.i("[媒体目标] probe 认证的实测源与会话地址不同：" + (old == null ? "首次 " : old + " → ")
+                    + h + ":" + a.getPort() + "（多地址设备，以实测源为准 —— D10 / 2.7）");
+            return;
+        }
         Log.i("[媒体目标] 以实测收包源为准：" + (old == null ? "首次 " : old + " → ")
-                + a.getAddress().getHostAddress() + ":" + a.getPort()
+                + h + ":" + a.getPort()
                 + "（invite/accept 里的 IP 只是初值，不是唯一目标 —— D10 / 2.7）");
     }
 
@@ -1296,7 +1350,7 @@ public final class AvTransport {
         lastFeedbackAtMs = System.currentTimeMillis();
     }
 
-    /** 收包计入口(与notePeerSource成对):只计对端媒体面包,喂存活判定 */
+    /** 收包计入口(与准入判据 admitMediaSource 成对):只计对端媒体面包,喂存活判定 */
     private void notePeerMediaPacket() {
         localRcvPackets++;
         peerLastRxAtMs = System.currentTimeMillis();
@@ -1476,6 +1530,8 @@ public final class AvTransport {
         peerMsid = "";
         peerTierOrdinal = -1;
         peerMediaTarget = null;   // 实测收包源随本通一起作废（下一通重新学）
+        srcRejectCount.set(0L);   // 源拒绝计数/日志节流同理，别把上一通的尾巴带到下一通的第一行日志里
+        lastSrcRejectLogAt = 0L;
         inbandDowngraded = false;
         tier = Tier.INBAND;
         // 五个计数与两条闩锁一并作废(残留值绝不流到下一通的存活日志)

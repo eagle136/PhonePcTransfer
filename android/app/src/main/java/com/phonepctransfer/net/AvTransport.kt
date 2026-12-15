@@ -318,9 +318,13 @@ class AvTransport(private val link: Link, private val sink: Sink) {
     @Volatile
     private var peerTierOrdinal = -1
 
-    /** 2.7(D10):实际发送目标=最近收包源地址:端口;唯一写入点notePeerSource */
+    /** 2.7(D10):实际发送目标=最近收包源地址:端口;唯一写入点adoptPeerSource */
     @Volatile
     private var peerMediaTarget: InetSocketAddress? = null
+
+    /** 源地址不符被丢的包数(1行/秒日志用);口径=本次通话,stop()/start()清零 */
+    private val srcRejectCount = java.util.concurrent.atomic.AtomicLong()
+    private var lastSrcRejectLogAt = 0L
 
     /** 定档时序被叫停(挂断/取消/呼叫失败/stop);probe循环每步查它 */
     @Volatile
@@ -593,6 +597,9 @@ class AvTransport(private val link: Link, private val sink: Sink) {
         this.peerTierOrdinal = -1
         // 2.7:发送目标随每通重新学(端口本就每通新建不复用,§4.1)
         this.peerMediaTarget = null
+        // 源拒绝计数/日志节流同理:别把上一通的尾巴带进下一通的第一行日志
+        this.srcRejectCount.set(0L)
+        this.lastSrcRejectLogAt = 0L
         this.negotiationStopped = false
         this.inbandDowngraded = false
         // 2.9:五个计数+两条闩锁随每通归零(跨通累积会把S23判成上一通的数)
@@ -825,7 +832,7 @@ class AvTransport(private val link: Link, private val sink: Sink) {
         }
     }
 
-    /** reader线程:收boundUdp数据报按类型分发;收到任何媒体包都notePeerSource */
+    /** reader线程:收boundUdp数据报按类型分发;收到任何媒体包都经 admitMediaSource 准入 */
     private fun avRecvLoop() {
         val rx = ByteArray(DG_MAX_REPORT)
         val p = java.net.DatagramPacket(rx, rx.size)
@@ -847,12 +854,13 @@ class AvTransport(private val link: Link, private val sink: Sink) {
                 return
             }
             val now = System.currentTimeMillis()
-            // S28：只接受通话对端的源地址——定档后不再让任意主机的"合法格式"媒体包进来播放/改目标
-            val srcIp = (p.socketAddress as? InetSocketAddress)?.address?.hostAddress
-            if (spec.peerIp.isNotEmpty() && !sameHost(srcIp, spec.peerIp)) {
+            // S28：只接受通话对端的源地址——定档后不再让任意主机的"合法格式"媒体包进来播放/改目标。
+            // 判据统一走 admitMediaSource：会话地址 **或** 已由带 msid 的 probe 认证学到的实测源
+            // （多地址设备必需：UDP 源地址不等于 invite/accept 里那个地址时，只按前者判会把对方整通音频丢光）。
+            if (!admitMediaSource(p.socketAddress)) {
+                countSrcReject(p.socketAddress)
                 continue
             }
-            notePeerSource(p.socketAddress)
             notePeerMediaPacket()
             val dg = try {
                 Protocol.decodeDatagram(rx, 0, p.length)
@@ -926,8 +934,10 @@ class AvTransport(private val link: Link, private val sink: Sink) {
                 return false
             }
             if (isPeerProbe(rx, p.length)) {
-                // 2.7:唯一的媒体面收包点⇒发送目标只在这里按实测源更新
-                notePeerSource(p.socketAddress)
+                // 2.7:唯一的媒体面收包点⇒发送目标只在这里按实测源更新。
+                // probe 正文是本通对端的随机 UUID(msid)：收到它即证明"这条包确实来自那台设备"，
+                // 所以多地址设备（UDP 源 ≠ 会话地址）也照学——不学就只会"发得出去、收不回来"。
+                adoptPeerSource(p.socketAddress)
                 notePeerMediaPacket()   // 2.9:同一收包点,计数与最后包时刻也在这里进
                 return true
             }
@@ -973,24 +983,72 @@ class AvTransport(private val link: Link, private val sink: Sink) {
         qCtrl.add(rep)
     }
 
-    /** 2.7:媒体面发送目标的唯一写入点;只许在"收到对端媒体包"处调;源变才打日志 */
-    private fun notePeerSource(from: SocketAddress?) {
-        val a = from as? InetSocketAddress ?: return
-        val addr = a.address ?: return
-        // S28：源 IP 必须等于通话对端——UDP 源地址可伪造，不能凭一个包就把后续媒体目标改写过去
-        val expect = spec.peerIp
-        if (expect.isNotEmpty() && !sameHost(addr.hostAddress, expect)) {
-            Log.w(TAG, "[媒体目标] 拒绝非对端源 ${addr.hostAddress}:${a.port}（期望 $expect），忽略该包")
+    /**
+     * 媒体面源准入（S28 的**唯一**判据，收包处只调它）。两条任一成立即放行：
+     *
+     *  ① 源地址 = 通话对端地址（老口径，绝大多数情况走这条）；
+     *  ② 源 (IP:port) = 本轮由**带 msid 的 probe** 认证后学到的 [peerMediaTarget]。
+     *
+     * 为什么必须有 ②：一台设备可以有多个全局地址（安卓 IPv6 隐私地址、Windows 临时 IPv6），
+     * UDP 套接字通配 bind 后由内核逐包选源地址，**完全可能不等于 invite/accept 里那个地址**
+     * （2026-12-15 现场：对端从 …:e5bd 发、期望 …:2eec，三通里两通"对方一句话也听不到"）。
+     * ② 并不放松安全性：probe 正文是对端本通的随机 UUID（msid），别人猜不出来；学到的是**精确 ip:port**。
+     */
+    private fun admitMediaSource(from: SocketAddress?): Boolean {
+        if (spec.peerIp.isEmpty()) {
+            return true   // 还没拿到对端地址（未定档/带内）：沿用老行为
+        }
+        val a = from as? InetSocketAddress ?: return false
+        val addr = a.address ?: return false
+        if (sameHost(addr.hostAddress, spec.peerIp)) {
+            return true
+        }
+        val t = peerMediaTarget
+        return t != null && t == a
+    }
+
+    /**
+     * 源地址不符：计数 +（<=1 行/秒）日志。
+     * 原先是**完全静默**的 continue ⇒ 现场分不清"对端一包没发"和"到了被本端拒掉"。
+     */
+    private fun countSrcReject(from: SocketAddress?) {
+        CallCounters.mediaDroppedBySource.inc()
+        srcRejectCount.incrementAndGet()
+        val now = System.currentTimeMillis()
+        if (now - lastSrcRejectLogAt < 1000L) {
             return
         }
+        lastSrcRejectLogAt = now
+        val src = (from as? InetSocketAddress)?.address?.hostAddress ?: "?"
+        val t = peerMediaTarget
+        Log.w(TAG, "[媒体目标] 源地址不符丢弃 ${srcRejectCount.getAndSet(0)} 包（最近源 $src" +
+                "，期望 ${spec.peerIp} 或已学到的实测源 ${t?.toString() ?: "（未学到）"}）")
+    }
+
+    /**
+     * 用**probe 的实测源**更新媒体发送目标（probe 已由 msid 认证，见 [isPeerProbe]）。
+     *
+     * 与"凭任意一个包就改目标"的区别：只在探针校验通过后调用，所以伪造包改不了目标（S28 保留原意）。
+     * 源与会话地址不同时**必须打日志**——那一行就是"多地址设备"的唯一实证。
+     */
+    private fun adoptPeerSource(from: SocketAddress?) {
+        val a = from as? InetSocketAddress ?: return
+        val addr = a.address ?: return
         val old = peerMediaTarget
         if (old != null && old == a) {
             return   // 源没变 ⇒ 不写、不打日志
         }
         peerMediaTarget = a
+        val h = addr.hostAddress
+        if (!sameHost(h, spec.peerIp)) {
+            Log.i(TAG, "[媒体目标] probe 认证的实测源与会话地址不同：" +
+                    (if (old == null) "首次 " else "$old → ") + h + ":" + a.port +
+                    "（多地址设备，以实测源为准 —— D10 / 2.7）")
+            return
+        }
         Log.i(TAG, "[媒体目标] 以实测收包源为准：" +
                 (if (old == null) "首次 " else "$old → ") +
-                addr.hostAddress + ":" + a.port +
+                h + ":" + a.port +
                 "（invite/accept 里的 IP 只是初值，不是唯一目标 —— D10 / 2.7）")
     }
 
@@ -1139,7 +1197,7 @@ class AvTransport(private val link: Link, private val sink: Sink) {
         lastFeedbackAtMs = System.currentTimeMillis()
     }
 
-    /** 2.7收包计入口(与notePeerSource成对):只计对端媒体面包,喂S23与P10 */
+    /** 2.7收包计入口(与准入判据 admitMediaSource 成对):只计对端媒体面包,喂S23与P10 */
     private fun notePeerMediaPacket() {
         localRcvPackets++
         peerLastRxAtMs = System.currentTimeMillis()
@@ -1306,6 +1364,8 @@ class AvTransport(private val link: Link, private val sink: Sink) {
         peerMsid = ""
         peerTierOrdinal = -1
         peerMediaTarget = null   // 2.7:实测收包源随本通作废(下一通重新学)
+        srcRejectCount.set(0L)
+        lastSrcRejectLogAt = 0L
         inbandDowngraded = false
         tier = Tier.INBAND
         // 2.9:五个计数与两条闩锁一并作废(与start归零成对,残值不流到下一通的S23日志)
