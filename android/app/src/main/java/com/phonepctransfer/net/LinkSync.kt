@@ -50,53 +50,86 @@ private val consentExec: java.util.concurrent.ExecutorService =
 internal fun Link.resendPendingFile(uri: Uri, p: MsgItem) {
         val s = sessionByGroup(p.peerIp)
         if (s == null) return // 会话没了：条目留在待发队列，下次握手再试
+        // 待发台账已无此条（发送完成/被取消）：滞留的补发触发直接作废
+        val st0 = store
+        if (st0 != null && !st0.hasPending(p.mid)) return
+        // 同一条已在补发/等待确认中：重复的 sync_req / 握手触发不再重复弹确认、不再重复入队
+        if (!resendQueued.add(p.mid)) {
+            log("补发 ${p.fileName} 已在进行中，忽略重复触发")
+            return
+        }
         // 补发前先校验名字（不合格别再去弹数据流量确认，直接提示并取消这条）
         val nameErr = if (p.isDir) NameRules.folderNameError(p.fileName) else NameRules.fileNameError(p.fileName)
         if (nameErr != null) {
+            resendQueued.remove(p.mid)
             notifyUser("$nameErr，已取消发送")
             store?.removePending(p.mid)
             return
         }
         // 确认环节放到发送队列之外（队列内等 90s 会把整条队列/手动发送一起堵死）
         consentExec.execute {
-            // 文件夹成员逐段校验：在**数据流量确认之前**拦下（不合规直接取消，别让用户白点确认）
-            if (p.isDir) {
-                val scan = FileIO.scanTree(ctx, uri)
-                if (scan.files.isEmpty()) {
-                    val why = if (scan.skipped > 0) "文件夹已不可读" else "空文件夹已忽略（未发送）"
-                    log("补发取消：$why（${p.fileName}）")
-                    store?.removePending(p.mid)
-                    denyFileByData(
-                        p.copy(status = Status.SENDING, progress = 0, peerIp = s.remoteIp),
-                        why, voteDenied = false
-                    )
+            try {
+                if (store?.hasPending(p.mid) != true) {
+                    resendQueued.remove(p.mid)
                     return@execute
                 }
-                NameRules.folderError(p.fileName, scan.files.map { it.relPath })?.let { err ->
-                    notifyUser("$err，已取消发送")
-                    store?.removePending(p.mid)
-                    denyFileByData(
-                        p.copy(status = Status.SENDING, progress = 0, peerIp = s.remoteIp),
-                        "$err，已取消发送", voteDenied = false
-                    )
-                    return@execute
+                // 文件夹成员逐段校验：在**数据流量确认之前**拦下（不合规直接取消，别让用户白点确认）
+                if (p.isDir) {
+                    val scan = FileIO.scanTree(ctx, uri)
+                    if (scan.files.isEmpty()) {
+                        val why = if (scan.skipped > 0) "文件夹已不可读" else "空文件夹已忽略（未发送）"
+                        log("补发取消：$why（${p.fileName}）")
+                        store?.removePending(p.mid)
+                        resendQueued.remove(p.mid)
+                        denyFileByData(
+                            p.copy(status = Status.SENDING, progress = 0, peerIp = s.remoteIp),
+                            why, voteDenied = false
+                        )
+                        return@execute
+                    }
+                    NameRules.folderError(p.fileName, scan.files.map { it.relPath })?.let { err ->
+                        notifyUser("$err，已取消发送")
+                        store?.removePending(p.mid)
+                        resendQueued.remove(p.mid)
+                        denyFileByData(
+                            p.copy(status = Status.SENDING, progress = 0, peerIp = s.remoteIp),
+                            "$err，已取消发送", voteDenied = false
+                        )
+                        return@execute
+                    }
                 }
-            }
-            val label = if (p.isDir) "发送文件夹" else "发送文件"
-            val kind = DataConsentText.KIND_FILE
-            val item = p.copy(status = Status.SENDING, progress = 0, peerIp = s.remoteIp)
-            when (ensureDataConsent(s.remoteIp, p.mid, kind, label, p.fileName, p.fileSize)) {
-                DataConsent.OK -> enqueueFileSend("补发 ${p.fileName}") { resendPendingFileGranted(uri, p) }
-                DataConsent.LOCAL_REFUSED -> denyFileByData(item, LOCAL_DENY_TEXT)
-                DataConsent.REMOTE_REFUSED -> denyFileByData(item, DataConsentText.peerRefusedText(kind))
-                DataConsent.REMOTE_TIMEOUT -> {} // P2-1：不是拒绝，留在待发队列等下次握手/手动重试
-                DataConsent.NO_SESSION -> {} // 会话已断：留在待发队列等下次
+                val label = if (p.isDir) "发送文件夹" else "发送文件"
+                val kind = DataConsentText.KIND_FILE
+                val item = p.copy(status = Status.SENDING, progress = 0, peerIp = s.remoteIp)
+                when (ensureDataConsent(s.remoteIp, p.mid, kind, label, p.fileName, p.fileSize)) {
+                    DataConsent.OK -> {
+                        enqueueFileSend("补发 ${p.fileName}") {
+                            try {
+                                resendPendingFileGranted(uri, p)
+                            } finally {
+                                resendQueued.remove(p.mid)
+                            }
+                        }
+                        return@execute
+                    }
+                    DataConsent.LOCAL_REFUSED -> denyFileByData(item, LOCAL_DENY_TEXT)
+                    DataConsent.REMOTE_REFUSED -> denyFileByData(item, DataConsentText.peerRefusedText(kind))
+                    DataConsent.REMOTE_TIMEOUT -> {} // P2-1：不是拒绝，留在待发队列等下次握手/手动重试
+                    DataConsent.NO_SESSION -> {} // 会话已断：留在待发队列等下次
+                }
+                // 未进入发送队列的分支：释放防重入记号
+                resendQueued.remove(p.mid)
+            } catch (t: Throwable) {
+                resendQueued.remove(p.mid)
+                log("补发 ${p.fileName} 确认流程异常: ${t.message}")
             }
         }
     }
 
 /** 已确认过数据流量的补发：真正进入串行发送队列执行 */
 internal fun Link.resendPendingFileGranted(uri: Uri, p: MsgItem) {
+        val st0 = store
+        if (st0 != null && !st0.hasPending(p.mid)) return
         val s = sessionByGroup(p.peerIp) ?: return
         val item = p.copy(status = Status.SENDING, progress = 0, peerIp = s.remoteIp)
         okUpdate(item)
@@ -187,6 +220,8 @@ internal fun Link.flushPendingNow(onlyIp: String?) {
                         continue
                     }
                     if (sessionForPending(p.peerIp) == null) continue
+                    // 同一条已在途/已排队补发：sync_req 重复触发不再重复入队（防同一待发目录被反复补发）
+                    if (inFlight.contains(p.mid) || resendQueued.contains(p.mid)) continue
                     // 票①/②/③仍在拦这台设备：条目留在队列，解除后由 setFileVote/clearDenyConsent 触发补发。
                     // 不能直接 enqueue：否则票③还在时会走 ensureDataConsent 反复弹确认框
                     if (fileGateBlocked(p.peerIp)) continue

@@ -220,7 +220,10 @@ class Link(internal val ctx: Context, internal val prefs: Prefs) {
         @Volatile var dl: Boolean = false,
 
         /** 对端支持数据流量确认(data_ask/data_ans,v2.7);老端→沿用"不在局域网段就提醒"老口径 */
-        @Volatile var dm: Boolean = false
+        @Volatile var dm: Boolean = false,
+
+        /** 对端支持清单拉取式文件夹传输(dir_manifest / dir_pull / dir_state,dp);老端→回退旧推送流程 */
+        @Volatile var dp: Boolean = false
     )
 
     /** 本端能力(由AppCore注入,握手时广播);必须在link.start()之前设置,否则首轮握手广播错误能力 */
@@ -388,6 +391,14 @@ class Link(internal val ctx: Context, internal val prefs: Prefs) {
     /** 入向连接闸门(AppCore注入,true=拒绝):后台不接受陌生设备主动连入;命中即close不发hello */
     @Volatile
     var incomingGate: ((ip: String) -> Boolean)? = null
+
+    /**
+     * 入向闸门的**身份级复核**(AppCore注入,true=拒绝):adopt 阶段按源 IP 查不到已知设备时，先挂起
+     * （见 Session.gatePending），等 hello 拿到 deviceId 后用这个再判一次。
+     * 起因：IPv6 隐私/临时地址会轮换，已配对设备从新地址连入会被按旧 IP 当成陌生设备拒掉。
+     */
+    @Volatile
+    var incomingGatePeer: ((peerId: String, ip: String) -> Boolean)? = null
 
     /** "本机当前是否走运营商数据网络"(AppCore注入);只有本机真在花钱流量时才需提醒 */
     @Volatile
@@ -591,6 +602,12 @@ class Link(internal val ctx: Context, internal val prefs: Prefs) {
         @Volatile var peerId = ""
         @Volatile var peerName = ""
         @Volatile var handshaked = false
+        /**
+         * 入向连接在 adopt 阶段被后台入向闸门按**源 IP** 判为陌生设备（后台 + 源 IP 没绑到已知设备）。
+         * 不当场 close：等对端 hello 报上 deviceId 后在 onHello 里按**身份**复核。
+         * 起因：IPv6 隐私/临时地址会轮换，已配对设备从新地址连入会被按旧 IP 当成陌生设备拒掉。
+         */
+        @Volatile internal var gatePending = false
 
         // ===== P4-5 配对状态 =====
         /** 内容帧（文本/剪贴板/文件/通话/历史）只有 paired=true 才许发/收 */
@@ -1361,6 +1378,13 @@ class Link(internal val ctx: Context, internal val prefs: Prefs) {
             "dir_have" -> onDirHave(j)
             "dir_end" -> runRxFinalize("dir_end") { onDirEnd(s, j) }
             "dir_missing" -> onDirMissing(j)
+            // ===== 清单拉取式文件夹传输（dp）=====
+            "dir_manifest" -> runCatching { dir.onManifest(s, j) }
+            "dir_pull" -> runCatching { dir.onPull(s, j) }
+            "dir_file_ack" -> runCatching { dir.onFileAck(j) }
+            "dir_progress" -> runCatching { dir.onProgress(j) }
+            "dir_done" -> runCatching { dir.onDone(j) }
+            "dir_state" -> runFrameTask("dir_state") { dir.onState(s, j) }
             "file_cancel" -> onRemoteFileCancel(j.optString("mid"))
             "sync_req" -> flushPending(s.remoteIp)
             "hsync_mids" -> runFrameTask("hsync_mids") { onHsyncMids(s, j) }
@@ -1506,6 +1530,20 @@ class Link(internal val ctx: Context, internal val prefs: Prefs) {
             stateNote = "对端版本过旧（缺少分块校验/配对），请同时升级两端"
             return
         }
+        // ===== 后台入向闸门（身份级复核）=====
+        // adopt 阶段按源 IP 判不出「已配对设备换了 IPv6 临时地址」，这里已知 deviceId，按身份再判一次：
+        // 已知设备（换成哪个地址都认得）→ 放行并转正；仍未知 → 此时才关门（不登记、不绑定、不写信任标记）。
+        if (s.gatePending) {
+            val deny = incomingGatePeer?.invoke(pid, s.remoteIp) ?: true
+            if (deny) {
+                log("后台拒接陌生设备入向连接：${s.remoteIp}（peer=$pid）")
+                s.close()
+                sessions.remove(s)
+                return
+            }
+            s.gatePending = false
+            log("后台放行连接：${s.remoteIp} 是已知设备（$pid）")
+        }
         // ===== 2 期：数据通道（lane）连接只挂载，不注册 peer、不参与去重 =====
         s.peerLanes = j.optInt("lanes", 1).coerceAtLeast(1)
         val jlane = j.optInt("lane", 0)
@@ -1565,10 +1603,12 @@ class Link(internal val ctx: Context, internal val prefs: Prefs) {
         s.caps.dl = j.optBoolean("dl", false)
         // 数据流量确认（v2.7）：老端不带该位 → 不发 data_ask，退回「对端不在局域网段就提醒本机」老口径
         s.caps.dm = j.optBoolean("dm", false)
+        // 清单拉取式文件夹传输（dp）：老端不带该位 → 走旧推送流程
+        s.caps.dp = j.optBoolean("dp", false)
 
         log(
             "握手成功 ← ${s.peerName}($pid) ${s.remoteIp} ${if (s.outgoing) "出向" else "入向"}" +
-                " caps[vid=${s.caps.vid}, cam=${s.caps.cam}, vcodec=$vc, hs=${s.caps.hs}, hd=${s.caps.hd}, dl=${s.caps.dl}]"
+                " caps[vid=${s.caps.vid}, cam=${s.caps.cam}, vcodec=$vc, hs=${s.caps.hs}, hd=${s.caps.hd}, dl=${s.caps.dl}, dp=${s.caps.dp}]"
         )
         // 设备已可达：撤掉这一台的 Doze 兜底闹钟（无论本次是谁拨的，都说明链路已恢复）
         KeepAliveAlarm.cancel(ctx, s.remoteIp)
@@ -1864,6 +1904,8 @@ class Link(internal val ctx: Context, internal val prefs: Prefs) {
         if (s.caps.hs) {
             runFrameTask("hsync_start") { startHsync(s) }
         }
+        // dp 目录任务恢复：接收端续拉 / 发送端续供或重发取消墓碑
+        runCatching { dir.onSessionReady(s) }
     }
 
     private fun showPairUi(ui: PairUi) {
@@ -2120,6 +2162,8 @@ class Link(internal val ctx: Context, internal val prefs: Prefs) {
      *  没有空闲块才排队等(背压);正在写盘的块绝不会再被读线程复用。见 LinkReceive.Rx */
     internal val rxMap = HashMap<String, Rx>()
     internal val dirMap = HashMap<String, DirRx>()
+    /** 清单拉取式文件夹传输（dp）流程实现 */
+    internal val dir = LinkDir(this)
 
     /** 被停滞暂停的单文件mid(v2.8):下一个进度帧到达时气泡回"发送中"并清标记;目录成员不用标记 */
     internal val pausedMids = ConcurrentHashMap.newKeySet<String>()
@@ -2751,6 +2795,10 @@ class Link(internal val ctx: Context, internal val prefs: Prefs) {
     fun cancelFile(mid: String) {
         if (mid.isEmpty()) return
         io {
+            // 清单拉取式文件夹任务（dp）：取消要写持久化墓碑 + 通知对端 dir_state(cancelled)
+            if (dir.handleCancelFile(mid)) {
+                return@io
+            }
             cancelled.add(mid)
             markCanceled(mid)
             dirHaveBox.remove(mid)
@@ -3067,12 +3115,12 @@ class Link(internal val ctx: Context, internal val prefs: Prefs) {
         internal const val SOCK_BUF_KB = 0
 
         /**
-         * 并发数据通道数（含主连接）。
-         * **已回到单连接 = 1**：真机实测单通道续传 1.1GB 约 8s（140MB/s），第二条 TCP 连接没有实测收益，
-         * 却多一条独立断链路径（任一连接被 reset 即整趟失败）；带宽改由自适应帧大小去跑满（见 AdaptiveFrame）。
-         * hello 用该值广播，老端据此不会再拨 lane（lanesFor 取 min）。lane 代码保留但不再拨号。
+         * 并发数据通道数（含主连接）。**恢复 2 线程 = 2**：主连接 + 1 条数据通道并行发 4MB 单元。
+         * 文件 ≤16MB 不走多通道，由发送入口回落单线程；末端剩余单元不足时
+         * 第二条通道自然闲置，主线程 join 后收尾，不强开新通道。
+         * hello 用该值广播，老端据此不会再拨 lane（lanesFor 取 min）。
          */
-        internal const val LANES = 1
+        internal const val LANES = 2
 
         /** lane 拨号超时：与主连接一致，3s 足够局域网/热点 */
         internal const val LANE_CONNECT_TIMEOUT_MS = 3000

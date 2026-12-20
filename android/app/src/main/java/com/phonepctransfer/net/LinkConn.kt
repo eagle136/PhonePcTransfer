@@ -319,11 +319,10 @@ internal fun Link.adopt(socket: SocketChannel, outgoing: Boolean, lane: Int = 0)
             return s
         }
         // 入向闸门（策略在 AppCore）：**后台不接受陌生设备主动连入**，只放行已知设备。
-        // 不打招呼、不进 sessions，直接 close 放掉 FD。出向不受此限（对端前台用户点击建立）。
+        // 这里只能按源 IP 查：IPv6 隐私/临时地址会轮换，已配对设备从新地址连入会查不到 →
+        // 只挂 gatePending 不立即 close，等 hello 报上 deviceId 后在 onHello 里按身份复核（见 Link.onHello）。
         if (!outgoing && rip.isNotEmpty() && incomingGate?.invoke(rip) == true) {
-            log("后台拒接陌生设备入向连接：$rip")
-            runCatching { s.close() }
-            return s
+            s.gatePending = true
         }
         sessions.add(s)
         TxStats.printer = { log(it) }   // 诊断行并入应用内日志（未绑定前只打 logcat）

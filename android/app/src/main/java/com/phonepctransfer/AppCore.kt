@@ -395,6 +395,10 @@ object AppCore {
             }
             // 入向闸门：后台不接受陌生设备（同口径：配对过或有往来才放行）
             link.incomingGate = { ip -> !appVisible && !trusted.isTrusted(trustKeyOf(ip)) }
+            // 身份级复核（hello 拿到 deviceId 后）：IPv6 临时地址轮换时按身份认人，已配对/有往来的设备换地址也放行
+            link.incomingGatePeer = { pid, ip ->
+                !appVisible && !trusted.isTrusted(pid) && !trusted.isTrusted(trustKeyOf(ip))
+            }
             // 传输/通话中保活不转纯被动
             link.keepAliveBusy = { call.isBusy() || link.hasAnyActiveTransfer() }
             // 数据流量确认：按本机是否运营商数据网

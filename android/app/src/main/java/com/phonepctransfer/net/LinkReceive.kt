@@ -930,10 +930,20 @@ internal fun Link.onBlkVerify(s: Session, j: JSONObject) {
         }
         runCatching {
             val mime = FileIO.mimeOf(prep.name)
+            // dp 清单拉取的可续传成员：按确定性 mid 找回 (dirId, relPath)，让续传落到原目录原路径
+            val dm = dir.memberOfMid(mid)
             val rx = createRx(
-                mid, prep.name, prep.size, prep.peerIp, mime, "", "", verified,
+                mid, prep.name, prep.size, prep.peerIp, mime, dm?.second ?: "", dm?.first ?: "", verified,
                 uriHint = prep.uri
             )
+            if (dm != null && dm.second.isNotEmpty()) {
+                synchronized(dirMap) { dirMap[dm.first] }?.let { d ->
+                    synchronized(d) {
+                        d.memberUris[dm.second] = prep.uri
+                        if (prep.uri !in d.receivedUris) d.receivedUris.add(prep.uri)
+                    }
+                }
+            }
             synchronized(rxMap) { rxMap[mid] = rx }
             BusyLock.begin("rx:$mid")
             log("续传就绪 ${prep.name}：大小核验通过，已截断到 ${TextUtil.humanSize(verified)}，等对端从该块起发")
@@ -1153,6 +1163,11 @@ internal fun Link.onFileFrame(s: Session, j: JSONObject) {
                 if (dir != null) {
                     val status: Status
                     val pct: Int
+                    if (isManagedByDp(dir.mid)) {
+                        // dp 清单拉取流程：记账/进度/定稿由链接层台账驱动（file_done 之后调 onMemberDone 校验并投递）
+                        synchronized(dir) { dir.lastActivity = System.currentTimeMillis() }
+                        log("清单成员落盘完成 ${rx.name}，等待 SHA-256 校验")
+                    } else {
                     synchronized(dir) {
                         // 按清单大小核对（dir_meta.sizes）：成员实收字节与清单不符 → 判未收妥
                         val expectSize = dir.expectSizes[rx.relPath]
@@ -1191,6 +1206,7 @@ internal fun Link.onFileFrame(s: Session, j: JSONObject) {
                         if (allDone) dir.finished = true
                     }
                     log("文件夹成员完成 ${rx.name}（${dir.doneFiles}/${dir.count}）大小核对=${if (ioOk) "通过" else "失败"}")
+                    }
                 } else {
                     // 单个文件收完：丢掉速率采样器（气泡靠样本过期自动隐藏数字）
                     endSpeed(mid)
@@ -1206,6 +1222,12 @@ internal fun Link.onFileFrame(s: Session, j: JSONObject) {
                     log("文件接收完成 ${rx.name} ${rx.received} B 大小核对=${if (ioOk) "通过" else "失败（落盘/字节数未过）"}")
                 }
                 sendOrDrop(s, Protocol.ack(mid, ioOk), "ack")
+                // dp 清单拉取：成员落盘收尾 → SHA-256 校验并投递给拉取循环（在 ack 之后，不影响落盘回执）
+                if (rx.dirId.isNotEmpty()) {
+                    runCatching { onDirMemberDone(s, rx, ioOk) }.onFailure {
+                        log("清单成员收尾失败 ${rx.name}: ${it.message}")
+                    }
+                }
                 // 触发过续传的普通单文件:把落盘实际字节数回发对端,与清单大小核对(大小校验,不做 hash)
                 if (ioOk && rx.startAt > 0 && rx.dirId.isEmpty()) {
                     val sz = if (diskSize >= 0) diskSize else rx.received
@@ -1460,16 +1482,17 @@ internal fun Link.onDirEnd(s: Session, j: JSONObject) {
         }
         if (missing.isEmpty()) {
             synchronized(dir) { dir.finished = true; dir.finishedAt = stamp }
-            finishDirReceiving(dir, emptyList(), 0)
-            // 回执（空清单 = 收齐）：发送端据此立即定稿，不必干等到超时
+            // 回执（空清单 = 收齐）：**先回执再释放任务槽**——releaseTask 会发 sync_req 触发对端补发，
+            // 先释放会让对端把仍在待发的同目录再推一轮（老流程无限重发的根因之一）
             sendOrDrop(s, Protocol.dirMissing(mid, emptyList()), "dir_missing", quiet = true)
+            finishDirReceiving(dir, emptyList(), 0)
             return
         }
         if (last) {
             // 对端已明说不再补发：定稿并回最后一版缺失清单（发送端据此如实标失败）
             synchronized(dir) { dir.finished = true; dir.finishedAt = stamp }
-            finishDirReceiving(dir, missing, 0)
             sendOrDrop(s, Protocol.dirMissing(mid, missing), "dir_missing", quiet = true)
+            finishDirReceiving(dir, missing, 0)
             return
         }
         log("文件夹 ${dir.name} 还差 ${missing.size} 个成员，已请求对端补发")

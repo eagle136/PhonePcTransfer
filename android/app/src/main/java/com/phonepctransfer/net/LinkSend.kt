@@ -49,11 +49,25 @@ import com.phonepctransfer.net.Link.Session
  * [Protocol.MAX_FRAME] 是整帧（4B 帧长字段的值 = 子类型 1B + midLen 1B + mid + seq 4B + 载荷）的上限，
  * 不是载荷上限：帧头固定占 `6 + midLen` 字节（见 [Protocol.chunkHeader] 的 `(buf.size - 4) + len`）。
  * 自适应顶档 8M 若原样当载荷发，8*1024*1024 + 6 + midLen 必然越界 → 抛「分片帧过大」→
- * 发送线程 catch 后关会话 → 重连再爬档再炸（大文件永远传不完）。所以在发送侧按 mid 的真实
+ * 发送线程 catch 后关会话 → 重连再发再炸（大文件永远传不完）。所以在发送侧按 mid 的真实
  * UTF-8 长度让位，一帧正好卡在 MAX_FRAME 上，既不改协议常量也不降档。
  */
 internal fun framePayloadCap(mid: String): Int =
     Protocol.MAX_FRAME - 6 - mid.toByteArray(Charsets.UTF_8).size
+
+/** 固定分片载荷（取消自适应）：局域网 8M，公网/其他 512K */
+internal const val FRAME_SIZE_LAN = 8 * 1024 * 1024
+internal const val FRAME_SIZE_WAN = 512 * 1024
+
+/**
+ * 按对端地址选固定分片大小：局域网侧（私有/回环/链路本地，先解 ::ffff: 映射）→ 8M；
+ * 公网侧 → 512K。判据与剪贴板局域网门控同口径（LanGate.isLanPeerIp），不再按抖动升降档。
+ */
+internal fun frameSizeForIp(ip: String?): Int {
+    val v = ip?.trim()?.substringBefore('%').orEmpty()
+    val bare = if (v.lowercase().startsWith("::ffff:")) v.substring(7) else v
+    return if (LanGate.isLanPeerIp(bare)) FRAME_SIZE_LAN else FRAME_SIZE_WAN
+}
 
 /** 单文件等对端 ack 的上限：超时只撤登记，不判失败、不出队（见 [scanAckTimeout]） */
 private const val ACK_WAIT_TIMEOUT_MS = 60_000L
@@ -130,7 +144,13 @@ internal fun Link.doSendFolder(
         }
         try {
             inFlightPeer[item.mid] = item.peerIp
-            doSendFolderInner(treeUri, item, files, emptyDirs, skipped)
+            // 对端支持「清单 + 拉取」流程（dp）→ 走新流程：先发清单（含 SHA-256），等接收端逐个 dir_pull 再发成员
+            val sdp = sessionForPending(item.peerIp)
+            if (sdp != null && sdp.caps.dp) {
+                dir.serveSendFolder(treeUri, item, files, skipped)
+            } else {
+                doSendFolderInner(treeUri, item, files, emptyDirs, skipped)
+            }
         } finally {
             inFlight.remove(item.mid)
             inFlightPeer.remove(item.mid)
@@ -550,6 +570,10 @@ internal fun Link.skipPrefix(ins: InputStream, len: Long): Boolean {
     /** 在途发送的 mid → 对端地址：发送停滞看门狗用（30s 无新字节 → 关该会话解阻塞） */
     internal val inFlightPeer = ConcurrentHashMap<String, String>()
 
+    /** 已受理补发（等待流量确认 / 已入发送队列 / 正在传）的 mid：sync_req 反复触发时不重复补发（PC 端同名） */
+    internal val resendQueued: MutableSet<String> =
+        java.util.Collections.newSetFromMap(ConcurrentHashMap<String, Boolean>())
+
     /** 在途发送的 mid → 最近一次写出新字节的时刻（发送停滞看门狗用） */
     internal val sendLastAt = ConcurrentHashMap<String, Long>()
 
@@ -696,7 +720,8 @@ internal fun Link.doSendFile(
         relPath: String = "",
         dirId: String = "",
         agg: DirProgress? = null,
-        throwOnFail: Boolean = false
+        throwOnFail: Boolean = false,
+        resumable: Boolean = false
     ) {
         // 队列里排着的任务（多为 syncNow→flushPendingNow 产生的「待发补发」）可能在用户取消之后才轮到：
         // 取消墓碑命中就直接跳过，**不再入待发台账、不再开传**。曾经这里漏判 ⇒ 取消完过几秒
@@ -736,7 +761,7 @@ internal fun Link.doSendFile(
         }
         try {
             inFlightPeer[item.mid] = item.peerIp
-            doSendFileInner(uri, item, relPath, dirId, agg, throwOnFail)
+            doSendFileInner(uri, item, relPath, dirId, agg, throwOnFail, resumable)
         } finally {
             inFlight.remove(item.mid)
             inFlightPeer.remove(item.mid)
@@ -782,7 +807,8 @@ internal fun Link.doSendFileInner(
         relPath: String = "",
         dirId: String = "",
         agg: DirProgress? = null,
-        throwOnFail: Boolean = false
+        throwOnFail: Boolean = false,
+        resumable: Boolean = false
     ) {
         // 首块计时起点：用来定位「链路已就绪」到「第一块数据真正出网」之间的空转
         val tTask = System.currentTimeMillis()
@@ -807,11 +833,16 @@ internal fun Link.doSendFileInner(
                 pauseForPeerBusy(item, dirId, agg)
                 return
             }
-            // ① 断点续传协商：只给「普通单文件」用。文件夹成员一律从 0 整文件发 ——
-            //   局域网下按文件粒度补发足够快，不做半成品偏移，省掉每成员一次往返和一堆对账代码
+            // ① 断点续传协商：普通单文件，或 dp 清单拉取的可续传成员（resumable=true，按确定性 mid 复用半成品）；
+            //   旧推送流程的文件夹成员仍从 0 整文件发。
             var offset = 0L
-            if (item.fileSize > 0 && dirId.isEmpty() && agg == null) {
+            val resumableMember = resumable && dirId.isNotEmpty()
+            if (item.fileSize > 0 && (dirId.isEmpty() && agg == null || resumableMember)) {
                 offset = negotiateResume(s, item.mid, item.fileName, item.fileSize, uri)
+                if (resumableMember && offset == item.fileSize) {
+                    // 成员续传协商报满量（异常残留半成品）：从头重收，保证成员收尾闭环
+                    offset = 0L
+                }
                 log(
                     "[首块计时] ${item.fileName} 续传协商 ${System.currentTimeMillis() - tTask}ms" +
                         " → offset=$offset（负数=无应答，将暂停）"
@@ -838,8 +869,21 @@ internal fun Link.doSendFileInner(
             }
             // 校验口径：只核对大小，不做 hash。续传前缀由 32MB 分块大小校验负责，
             // 正常传输收尾核对「磁盘字节数 == 实收 == 声明」，续传完成后再由 file_verify(size) 端到端核对。
-            // ①-a 多通道分支已停用（回到单连接：第二条 TCP 连接在千兆局域网无实测收益，
-            //   却多一条独立断链路径，且要求 4MB 单元的窗口重排）。保留 doSendUnitized 代码但不再调用。
+            // ①-a 多通道分支（恢复 2 线程）：非续传 + 文件 >16MB + 源可开 FileChannel
+            //   → lanesFor 实建 ≥2 条通道并行发，谁空谁领 4MB 单元；末端剩余单元不足再开一条通道时，
+            //   第二条通道自然闲置，主线程 join 全部通道后收尾，不强开新通道。
+            //   条件不满足（≤16MB/续传/虚拟文档/通道建不起来）落回下面零拷贝/流式单线程路径。
+            if (offset == 0L && item.fileSize > 16L * 1024 * 1024) {
+                val probe = FileIO.openSourceChannel(ctx, uri)
+                if (probe != null) {
+                    runCatching { probe.close() }
+                    val lanes = lanesFor(s, Link.LANES)
+                    if (lanes.size >= 2) {
+                        doSendUnitized(s, item, uri, mime, relPath, dirId, agg, lanes)
+                        return
+                    }
+                }
+            }
             // ①-b 零拷贝分支（P1-4）：非续传 + 源可 seek → 每块 transferTo 直送 socket，数据不进用户态内存。
             // 续传需先把源流推进到 offset，走下面的流式路径；不可 seek 的源（云盘虚拟文档等）同样回落。
             if (Link.ZC_SEND && offset == 0L && item.fileSize > 0) {
@@ -871,13 +915,13 @@ internal fun Link.doSendFileInner(
                 }
             }
             ins.use { stream ->
-                // ③ 双 8MB 缓冲交替读源（后台线程读盘，与网络发送重叠），分片长度由自适应帧决定
+                // ③ 双 8MB 缓冲交替读源（后台线程读盘，与网络发送重叠），分片长度按对端地址固定
                 s.send(
                     Protocol.fileMeta(item.mid, item.fileName, item.fileSize, mime, "", offset, relPath, dirId)
                 )
                 val reader = BlockReader(stream, Protocol.RX_BUF_SIZE)
-                // 自适应帧：1M 起步，0.5s 一评估，抖了降两档，顶档 8M（见 AdaptiveFrame）
-                val frame = AdaptiveFrame(item.fileName)
+                // 固定分片（取消自适应）：局域网 8M / 公网 512K
+                val frameSize = frameSizeForIp(s.remoteIp)
                 try {
                     // 帧序号只用于接收端按序校验，与文件偏移无关，续传也从 0 起
                     var seq = 0
@@ -918,13 +962,10 @@ internal fun Link.doSendFileInner(
                                 pauseForPeerBusy(item, dirId, agg)
                                 return
                             }
-                            // 帧长自适应（读块 8MB 是上限，档位再高也按块切）
-                            // 单帧整帧上限是 MAX_FRAME，帧头(6B+mid)也要占额度 -> 载荷再多夹一道上限，
-                            // 否则顶档 8M 必然抛「分片帧过大」(见 [framePayloadCap])
-                            val len = minOf(frame.size(), n - off, framePayloadCap(item.mid))
-                            val w0 = System.nanoTime()
+                            // 固定分片：局域网 8M / 公网 512K；单帧整帧上限是 MAX_FRAME，帧头(6B+mid)也要占额度 -> 载荷再夹一道上限，
+                            // 否则 8M 档必然抛「分片帧过大」(见 [framePayloadCap])
+                            val len = minOf(frameSize, n - off, framePayloadCap(item.mid))
                             s.sendChunk(item.mid, seq, buf, off, len)
-                            frame.onFrame(len, System.nanoTime() - w0)
                             seq++
                             off += len
                             sent += len
@@ -1054,8 +1095,8 @@ internal fun Link.doSendFileZeroCopy(
         var seq = 0
         var sent = 0L
         var lastPct = -1
-        // 自适应帧（与流式路径同规则）：1M 起步，0.5s 一评估，抖了降两档，顶档 8M
-        val frame = AdaptiveFrame(item.fileName)
+        // 固定分片（取消自适应）：局域网 8M / 公网 512K
+        val frameSize = frameSizeForIp(s.remoteIp)
         while (sent < total) {
             if (isCancelled(item.mid, dirId)) {
                 cancelled.remove(item.mid)
@@ -1079,11 +1120,9 @@ internal fun Link.doSendFileZeroCopy(
                 pauseForPeerBusy(item, dirId, agg)
                 return
             }
-            // 与块读路径同规则：8M 档的载荷要扣掉帧头(6B+mid)，见 [framePayloadCap]
-            val len = minOf(total - sent, minOf(frame.size().toLong(), framePayloadCap(item.mid).toLong())).toInt()
-            val w0 = System.nanoTime()
+            // 与块读路径同规则：8M 分片的载荷要扣掉帧头(6B+mid)，见 [framePayloadCap]
+            val len = minOf(total - sent, minOf(frameSize.toLong(), framePayloadCap(item.mid).toLong())).toInt()
             s.sendChunkFile(item.mid, seq, src, sent, len)
-            frame.onFrame(len, System.nanoTime() - w0)
             seq++
             sent += len
             // 发送停滞看门狗：每写出一块刷新「最近进度时刻」

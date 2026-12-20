@@ -57,6 +57,8 @@ public final class Msg {
     public boolean isDir = false;
     /** 文件夹传输的成员文件数（isDir=true 时有效） */
     public int dirCount = 0;
+    /** 仅内存态：该条（文件夹拉取模式下的成员）发送前允许走断点续传协商（file_query/file_resume/blk_verify） */
+    public boolean resumable = false;
 
     public boolean isSelf() {
         return dir == DIR_SELF;

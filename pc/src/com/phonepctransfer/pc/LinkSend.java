@@ -188,6 +188,11 @@ final class LinkSend {
      */
     void resendPendingFile(String peerIp, Msg p, File path,
                                    List<File> files, List<String> emptyDirs, int skipped) {
+        // 陈旧的补发任务（排队期间该条已被完成/取消/移出待发队列）：直接跳过，不再开传
+        if (L.store != null && !L.store.hasPending(p.mid)) {
+            L.log("补发跳过：条目 " + p.fileName + " 已不在待发队列（已完成或已取消）");
+            return;
+        }
         if (skipped > 0) {
             L.log("注意：目录过深/过大或部分子树读取失败，" + skipped + " 个分支未包含在补发中");
         }
@@ -333,6 +338,29 @@ final class LinkSend {
     }
 
     void doSendFolder(File dir, Msg item, List<File> files, List<String> emptyDirs, int skipped) {
+        // 已完整送达过这台设备的文件夹：直接跳过（与单文件 isFileDelivered 同口径，
+        // 防止 hsync / 待发补发把同 mid 整个目录再重发一轮）
+        if (isFileDelivered(item.mid, item.peerIp)) {
+            L.log("文件夹 " + item.fileName + " 本机已完整送达该设备，跳过重复发送");
+            if (L.store != null) {
+                L.store.removePending(item.mid);
+            }
+            Msg done = new Msg();
+            done.mid = item.mid;
+            done.peerIp = item.peerIp;
+            done.dir = Msg.DIR_SELF;
+            done.kind = Msg.KIND_FILE;
+            done.fileName = item.fileName;
+            done.fileSize = item.fileSize;
+            done.isDir = true;
+            done.dirCount = item.dirCount;
+            done.progress = 100;
+            done.status = Msg.ST_OK;
+            if (L.listener != null) {
+                L.listener.onMessageUpdated(done);
+            }
+            return;
+        }
         // 开传前先入待发队列（防强杀）：整目录发送成功后才移除。
         // 注意 L.dirSendState 是内存态，重启后为空 —— 成员凭各自半成品（partials）续传，
         // 已完整送达的成员会整文件重传一遍（对端生成重复副本，可手动删，不影响正确性）。
@@ -359,7 +387,13 @@ final class LinkSend {
                 pauseDirForPeerBusy(item);
                 return;
             }
-            doSendFolderInner(dir, item, files, emptyDirs, skipped);
+            // 对端支持「清单 + 拉取」流程（dp）→ 走新流程：先发清单（含 SHA-256），等接收端逐个 dir_pull 再发成员
+            Session sdp = L.sessionOf(item.peerIp);
+            if (sdp != null && sdp.caps.dp()) {
+                L.dir.serveSendFolder(dir, item, files, skipped);
+            } else {
+                doSendFolderInner(dir, item, files, emptyDirs, skipped);
+            }
         } catch (InterruptedException ie) {
             Thread.currentThread().interrupt();
             L.log("等空槽被中断，文件夹 " + item.fileName + " 留在待发队列");
@@ -591,6 +625,8 @@ final class LinkSend {
                 if (L.listener != null) {
                     L.listener.onMessageUpdated(u);
                 }
+                // 送达台账：整目录成功即登记（与 Android 端同口径），后续 hsync / 补发不再重发该 mid
+                markFileDelivered(item.mid, item.peerIp);
                 L.log("文件夹发送完成 " + item.fileName + "（" + files.size() + " 个文件）");
             } else {
                 u.status = Msg.ST_FAILED;
@@ -917,8 +953,13 @@ final class LinkSend {
             // ① 断点续传协商：只给「普通单文件」用。文件夹成员一律从 0 整文件发 ——
             //   局域网下按文件粒度补发足够快，省掉每成员一次往返和一堆对账代码
             long offset = 0L;
-            if (item.fileSize > 0 && (dirId == null || dirId.isEmpty()) && agg == null) {
+            boolean resumableMember = item.resumable && dirId != null && !dirId.isEmpty();
+            if (item.fileSize > 0 && (((dirId == null || dirId.isEmpty()) && agg == null) || resumableMember)) {
                 offset = negotiateResume(s, item.mid, item.fileName, item.fileSize);
+                if (resumableMember && offset == item.fileSize) {
+                    // 成员续传协商报满量（异常残留半成品）：从头重收，保证成员收尾闭环
+                    offset = 0L;
+                }
                 L.log("[首块计时] " + item.fileName + " 续传协商 "
                         + (System.currentTimeMillis() - tTask) + "ms → offset=" + offset);
                 if (offset < 0) {
@@ -943,7 +984,16 @@ final class LinkSend {
                     L.log("断点续传 " + item.fileName + "：对端已有 " + offset + " B，校验后续传");
                 }
             }
-            // ①-b 多通道分支已停用（回到单连接，见 Link.LANES 注释）：doSendUnitized 保留但不再调用。
+            // ①-b 多通道分支（恢复 2 线程）：非续传 + 文件 >16MB → lanesFor 实建 ≥2 条
+            //   通道并行发，谁空谁领 4MB 单元；末端剩余单元不足再开一条通道时，第二条通道自然闲置，
+            //   主线程 join 全部通道后收尾，不强开新通道。条件不满足落回下面零拷贝/流式单线程路径。
+            if (offset == 0L && item.fileSize > 16L * 1024 * 1024) {
+                java.util.List<Session> lanes = L.lanesFor(s, Link.LANES);
+                if (lanes.size() >= 2) {
+                    doSendUnitized(s, f, item, relPath, dirId, agg, lanes);
+                    return;
+                }
+            }
             // ①-c 零拷贝分支（P1-4）：非续传 + 源是真实文件 → 每块 transferTo 直送 socket，数据不进用户态内存。
             if (Link.ZC_SEND && offset == 0L && item.fileSize > 0) {
                 FileChannel zc = null;
@@ -977,12 +1027,12 @@ final class LinkSend {
                 }
             }
             try {
-                // ③ 双 8MB 缓冲交替读源（后台线程读盘，与网络发送重叠），分片长度由自适应帧决定
+                // ③ 双 8MB 缓冲交替读源（后台线程读盘，与网络发送重叠），分片长度按对端地址固定
                 s.send(Protocol.fileMeta(item.mid, item.fileName, item.fileSize,
                         "application/octet-stream", "", offset, relPath, dirId));
                 Link.BlockReader reader = new Link.BlockReader(in, Protocol.RX_BUF_SIZE);
-            // 自适应帧：1M 起步，0.5s 一评估，抖了降两档，顶档 8M（与安卓端同规则）
-            AdaptiveFrame frame = new AdaptiveFrame(item.fileName);
+                // 固定分片（取消自适应）：局域网 8M / 公网 512K
+                int frameSize = frameSizeForIp(s.remoteIp());
                 try {
                     // 帧序号只用于接收端按序校验，与文件偏移无关，续传也从 0 起
                     int seq = 0;
@@ -1021,9 +1071,8 @@ final class LinkSend {
                                 L.log("文件发送已取消 " + item.fileName + "（已发 " + sent + " B）");
                                 return;
                             }
-                            // 帧长自适应（1M 起步，0.5s 一评估，抖了降两档）：读块 8MB 是上限，档位再高也按块切
-                            // 单帧整帧上限是 MAX_FRAME，帧头(6B+mid)也占额度 -> 载荷再夹一道上限，
-                            // 否则顶档 8M 必然抛「分片帧过大」（与安卓 framePayloadCap 同构）
+                            // 固定分片：局域网 8M / 公网 512K；单帧整帧上限是 MAX_FRAME，帧头(6B+mid)也占额度 -> 载荷再夹一道上限，
+                            // 否则 8M 档必然抛「分片帧过大」（与安卓 framePayloadCap 同构）
                             if (L.consumePeerBusy(item.mid)) {
                                 // 分片边界：对端忙 ⇒ 停手（单文件落暂停态 / 成员抛给整目录）
                                 pauseForPeerBusy(item, dirId, agg);
@@ -1046,10 +1095,8 @@ final class LinkSend {
                                 }
                                 return;
                             }
-                            int len = Math.min(Math.min(frame.size(), n(e) - off), framePayloadCap(item.mid));
-                            long w0 = System.nanoTime();
+                            int len = Math.min(Math.min(frameSize, n(e) - off), framePayloadCap(item.mid));
                             s.sendChunk(item.mid, seq, e.buf, off, len);
-                            frame.onFrame(len, System.nanoTime() - w0);
                             seq++;
                             off += len;
                             sent += len;
@@ -1418,8 +1465,8 @@ final class LinkSend {
         int seq = 0;
         long sent = 0L;
         int lastPct = -1;
-        // 自适应帧（与流式路径同规则）：1M 起步，0.5s 一评估，抖了降两档，顶档 8M
-        AdaptiveFrame frame = new AdaptiveFrame(item.fileName);
+        // 固定分片（取消自适应）：局域网 8M / 公网 512K
+        int frameSize = frameSizeForIp(s.remoteIp());
         while (sent < total) {
             if (L.isCancelled(item.mid, dirId)) {
                 L.cancelled.remove(item.mid);
@@ -1452,11 +1499,9 @@ final class LinkSend {
                 }
                 return;
             }
-            // 与流式路径同规则：8M 档的载荷要扣掉帧头(6B+mid)，见 framePayloadCap
-            int len = (int) Math.min(total - sent, (long) Math.min(frame.size(), framePayloadCap(item.mid)));
-            long w0 = System.nanoTime();
+            // 与流式路径同规则：8M 分片的载荷要扣掉帧头(6B+mid)，见 framePayloadCap
+            int len = (int) Math.min(total - sent, (long) Math.min(frameSize, framePayloadCap(item.mid)));
             s.sendChunkFile(item.mid, seq, src, sent, len);
-            frame.onFrame(len, System.nanoTime() - w0);
             seq++;
             sent += len;
             // 发送停滞看门狗：每写出一块刷新「最近进度时刻」
@@ -1561,6 +1606,18 @@ final class LinkSend {
      */
     static int framePayloadCap(String mid) {
         return Protocol.MAX_FRAME - 6 - mid.getBytes(java.nio.charset.StandardCharsets.UTF_8).length;
+    }
+
+    /** 固定分片载荷（取消自适应）：局域网 8M，公网/其他 512K */
+    static final int FRAME_SIZE_LAN = 8 * 1024 * 1024;
+    static final int FRAME_SIZE_WAN = 512 * 1024;
+
+    /**
+     * 按对端地址选固定分片大小：局域网侧（私有/回环/链路本地，含 ::ffff: 映射）→ 8M；公网侧 → 512K。
+     * 判据与剪贴板局域网门控同口径（{@link LocalIps#isLanPeer}），不再按吞吐抖动升降档。
+     */
+    static int frameSizeForIp(String ip) {
+        return LocalIps.isLanPeer(ip) ? FRAME_SIZE_LAN : FRAME_SIZE_WAN;
     }
 
     /**

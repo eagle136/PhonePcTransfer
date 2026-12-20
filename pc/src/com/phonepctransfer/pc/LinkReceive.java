@@ -1188,7 +1188,11 @@ final class LinkReceive {
             return;
         }
         try {
-            Rx rx = createRx(mid, prep.name, prep.size, prep.peerIp, "", "", verified, prep.path);
+            // 清单拉取流程（dp）的成员续传：补回所属目录与相对路径，收尾才能记回目录进度
+            String[] mem = L.dir.memberOfMid(mid);
+            Rx rx = mem != null
+                    ? createRx(mid, prep.name, prep.size, prep.peerIp, mem[1], mem[0], verified, prep.path)
+                    : createRx(mid, prep.name, prep.size, prep.peerIp, "", "", verified, prep.path);
             synchronized (L.rxMap) {
                 L.rxMap.put(mid, rx);
             }
@@ -1614,6 +1618,14 @@ final class LinkReceive {
                     + (ioOk ? "通过" : "失败（落盘/字节数未过）"));
         }
         L.trySend(s, Protocol.ack(mid, ioOk));
+        // 清单拉取流程（dp）：通知拉取驱动做 SHA-256 校验、持久化完成标记并回执/续拉下一项
+        if (!rx.dirId.isEmpty()) {
+            try {
+                L.dir.onMemberDone(s, rx, ioOk);
+            } catch (Throwable t) {
+                L.log("清单成员结果回调失败: " + t);
+            }
+        }
         // 触发过续传的普通单文件：把落盘实际字节数回发对端，与清单大小核对（大小校验，不做 hash）
         if (ioOk && rx.startAt > 0 && rx.dirId.isEmpty()) {
             long sz = diskSize >= 0 ? diskSize : rx.received;
@@ -2006,9 +2018,10 @@ final class LinkReceive {
                 dir.finished = true;
                 dir.finishedAt = stamp;
             }
-            finishDirReceiving(dir, new java.util.ArrayList<String>(), 0);
-            // 回执（空清单 = 收齐）：发送端据此立即定稿，不必干等到超时
+            // 先回执再放槽：放槽会发 sync_req 触发对端 flushPending，
+            // 顺序颠倒会让对端在收到回执前又把仍在待发队列的同一目录重新入队补发（无限重发）
             L.trySend(s, Protocol.dirMissing(mid, new java.util.ArrayList<String>()));
+            finishDirReceiving(dir, new java.util.ArrayList<String>(), 0);
             return;
         }
         if (last) {
@@ -2017,8 +2030,8 @@ final class LinkReceive {
                 dir.finished = true;
                 dir.finishedAt = stamp;
             }
-            finishDirReceiving(dir, missing, 0);
             L.trySend(s, Protocol.dirMissing(mid, missing));
+            finishDirReceiving(dir, missing, 0);
             return;
         }
         L.log("文件夹 " + dir.name + " 还差 " + missing.size() + " 个成员，已请求对端补发");

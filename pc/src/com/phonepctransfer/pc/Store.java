@@ -2980,6 +2980,19 @@ public final class Store {
         return "";
     }
 
+    /** 这条 mid 是否还在待发队列（补发任务入口复核：已完成/已取消/已移出的陈旧任务直接跳过） */
+    public synchronized boolean hasPending(String mid) {
+        if (mid == null || mid.isEmpty()) {
+            return false;
+        }
+        for (Map<String, Object> r : loadPendingRaw()) {
+            if (mid.equals(Json.str(r, "mid", ""))) {
+                return true;
+            }
+        }
+        return false;
+    }
+
     private List<Map<String, Object>> loadPendingRaw() {
         if (pendingCache != null) {
             return pendingCache;
@@ -3021,6 +3034,120 @@ public final class Store {
         }
         // 重写后以新列表为准（调用方通常就是基于旧 cache 变异出来的，等价但更稳）
         pendingCache = list;
+    }
+
+    // ==================== 清单拉取式文件夹任务（dir_tasks.json，dp 流程） ====================
+    // role: "send"（本端发送该目录）/ "recv"（本端按清单拉取接收）
+    // state: "active" / "cancelled" / "done" / "failed"
+    private Path dirTaskFile() {
+        return root.resolve("dir_tasks.json");
+    }
+
+    private List<Map<String, Object>> dirTaskCache;
+
+    @SuppressWarnings("unchecked")
+    private List<Map<String, Object>> loadDirTasksRaw() {
+        if (dirTaskCache != null) {
+            return dirTaskCache;
+        }
+        List<Map<String, Object>> out = new ArrayList<Map<String, Object>>();
+        Path f = dirTaskFile();
+        if (Files.exists(f)) {
+            try {
+                String t = new String(Files.readAllBytes(f), StandardCharsets.UTF_8).trim();
+                if (!t.isEmpty()) {
+                    Object o = Json.parse(t);
+                    if (o instanceof List) {
+                        for (Object x : (List<Object>) o) {
+                            if (x instanceof Map) {
+                                out.add((Map<String, Object>) x);
+                            }
+                        }
+                    }
+                }
+            } catch (Throwable e) {
+                Log.w("读 dir_tasks.json 失败: " + e);
+            }
+        }
+        dirTaskCache = out;
+        return out;
+    }
+
+    private void writeDirTasksRaw(List<Map<String, Object>> list) {
+        try {
+            atomicWrite(dirTaskFile(), Json.stringify(list).getBytes(StandardCharsets.UTF_8));
+        } catch (IOException e) {
+            Log.w("写 dir_tasks.json 失败: " + e);
+        }
+        dirTaskCache = list;
+    }
+
+    /** 按 mid 取目录任务（返回内存副本引用，调用方不要直接改后再依赖落盘） */
+    public synchronized Map<String, Object> getDirTask(String mid) {
+        for (Map<String, Object> r : loadDirTasksRaw()) {
+            if (mid.equals(Json.str(r, "mid", ""))) {
+                return r;
+            }
+        }
+        return null;
+    }
+
+    /** 全部目录任务 */
+    public synchronized List<Map<String, Object>> loadDirTasks() {
+        List<Map<String, Object>> out = new ArrayList<Map<String, Object>>();
+        for (Map<String, Object> r : loadDirTasksRaw()) {
+            out.add(r);
+        }
+        return out;
+    }
+
+    /** 写入/覆盖一条目录任务（按 mid 唯一），顺带清理超龄终态任务 */
+    public synchronized void saveDirTask(Map<String, Object> task) {
+        if (task == null) {
+            return;
+        }
+        String mid = Json.str(task, "mid", "");
+        if (mid.isEmpty()) {
+            return;
+        }
+        List<Map<String, Object>> cur = loadDirTasksRaw();
+        boolean found = false;
+        for (int i = 0; i < cur.size(); i++) {
+            if (mid.equals(Json.str(cur.get(i), "mid", ""))) {
+                cur.set(i, task);
+                found = true;
+                break;
+            }
+        }
+        if (!found) {
+            cur.add(task);
+        }
+        // 终态任务保留 14 天（墓碑用于离线对端重连后告知取消），过期回收
+        long now = System.currentTimeMillis();
+        final long keepMs = 14L * 24 * 3600 * 1000;
+        List<Map<String, Object>> keep = new ArrayList<Map<String, Object>>();
+        for (Map<String, Object> r : cur) {
+            String st = Json.str(r, "state", "");
+            long ts = Json.lng(r, "updatedAt", now);
+            if ("active".equals(st) || now - ts < keepMs) {
+                keep.add(r);
+            }
+        }
+        writeDirTasksRaw(keep);
+    }
+
+    public synchronized void removeDirTask(String mid) {
+        List<Map<String, Object>> cur = loadDirTasksRaw();
+        boolean changed = false;
+        for (int i = cur.size() - 1; i >= 0; i--) {
+            if (mid.equals(Json.str(cur.get(i), "mid", ""))) {
+                cur.remove(i);
+                changed = true;
+            }
+        }
+        if (changed) {
+            writeDirTasksRaw(cur);
+        }
     }
 
     // ==================== 送达台账（同 mid 不重发，扛进程重启；S22/S31） ====================

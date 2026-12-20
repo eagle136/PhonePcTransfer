@@ -173,6 +173,8 @@ public final class Link {
         volatile boolean dl;
         /** 对端支持「数据流量确认」（data_ask / data_ans，v2.7 起） */
         volatile boolean dm;
+        /** 对端支持「清单拉取式文件夹传输」（dir_manifest / dir_pull / dir_state，dp 起） */
+        volatile boolean dp;
         volatile java.util.List<String> vcodec = new java.util.ArrayList<String>();
 
         public boolean vid() {
@@ -199,6 +201,11 @@ public final class Link {
         /** 对端支持数据流量确认（v2.7）：本端才敢发 data_ask 并等它的 data_ans */
         public boolean dm() {
             return dm;
+        }
+
+        /** 对端支持清单拉取式文件夹传输（dp）：本端才走 dir_manifest/dir_pull 新流程，老端回退旧推送 */
+        public boolean dp() {
+            return dp;
         }
 
         public java.util.List<String> vcodec() {
@@ -556,11 +563,12 @@ public final class Link {
     static final int SOCK_BUF_KB = 0;
 
     /**
-     * 并发数据通道数（含主连接）。**已回到单连接 = 1**：单通道续传实测 1.1GB 约 8s（140MB/s），
-     * 第二条 TCP 连接没有实测收益却多一条断链路径；带宽改由自适应帧大小跑满（见 AdaptiveFrame）。
+     * 并发数据通道数（含主连接）。**恢复 2 线程 = 2**：主连接 + 1 条数据通道并行发 4MB 单元。
+     * 文件 ≤16MB 不走多通道，由发送入口回落单线程；末端剩余单元不足时
+     * 第二条通道自然闲置，主线程 join 后收尾，不强开新通道。
      * hello 用该值广播，对端 lanesFor 取 min 后不会再拨 lane。
      */
-    static final int LANES = 1;
+    static final int LANES = 2;
     /** lane 拨号超时（与主连接一致，3s 足够局域网/热点） */
     static final int LANE_CONNECT_TIMEOUT_MS = 3000;
     /** 等 lane 握手的上限；超时按该 lane 不可用处理，降级不失败 */
@@ -1038,6 +1046,7 @@ public final class Link {
 final LinkHsync hsync = new LinkHsync(this);
 final LinkReceive rx = new LinkReceive(this);
 final LinkSend send = new LinkSend(this);
+    final LinkDir dir = new LinkDir(this);
 final LinkCall call = new LinkCall(this);
     final LinkConsent consent = new LinkConsent(this);
 
@@ -1153,6 +1162,12 @@ final LinkCall call = new LinkCall(this);
         volatile String peerId = "";
         volatile String peerName = "";
         volatile boolean handshaked = false;
+        /**
+         * 入向连接在 adopt 阶段被「后台入向闸门」按**源 IP** 判为陌生设备（窗口隐藏 + 源 IP 没绑到已知设备）。
+         * 不再当场 close：等对端 hello 报上 deviceId 后按**身份**复核（见 onHello）。
+         * 起因：IPv6 隐私/临时地址每天轮换，已配对设备从新地址连入会被按旧 IP 当成陌生设备拒掉。
+         */
+        volatile boolean gatePending = false;
         /** 对端能力(由hello协商得到)。握手前是"全false"——因此默认不会发视频帧 */
         final PeerCaps caps = new PeerCaps();
         /** 2 期：本条连接的角色。0 = 主连接（唯一注册 peer 的那条）；>0 = 纯数据通道 */
@@ -1739,13 +1754,12 @@ final LinkCall call = new LinkCall(this);
             s.close();
             return null;
         }
-        // 后台入向闸门(与安卓端incomingGate同规则):窗口隐藏进托盘时只放行已知设备(握手过+有消息/文件往来),
-        // 陌生设备直接close,不发hello、不进sessions;前台不受限
+        // 后台入向闸门(与安卓端incomingGate同规则):窗口隐藏进托盘时只放行已知设备(握手过+有消息/文件往来)。
+        // 这里只能按源 IP 查：IPv6 临时地址会轮换，已配对设备从新地址连入会查不到 → 只挂标记 gatePending，
+        // 不立即 close；等 hello 拿到 deviceId 后在 onHello 里按身份复核（已知 → 放行；陌生 → 关门）。
         if (!outgoing && !rip.isEmpty() && windowHidden.getAsBoolean()
                 && (store == null || !store.isTrustedAddr(rip))) {
-            log("后台拒接陌生设备入向连接：" + rip);
-            s.close();
-            return null;
+            s.gatePending = true;
         }
         sessions.add(s);
         log("接纳" + (outgoing ? "主动" : "被动") + "连接 " + s.remoteIp()
@@ -2225,6 +2239,25 @@ final LinkCall call = new LinkCall(this);
             case "dir_missing":
                 rx.onDirMissing(j);
                 break;
+            case "dir_manifest":
+                trustContent(s.remoteIp());
+                dir.onManifest(s, j);
+                break;
+            case "dir_pull":
+                dir.onPull(s, j);
+                break;
+            case "dir_file_ack":
+                dir.onFileAck(j);
+                break;
+            case "dir_progress":
+                dir.onProgress(j);
+                break;
+            case "dir_done":
+                dir.onDone(j);
+                break;
+            case "dir_state":
+                dir.onState(s, j);
+                break;
             case "file_cancel":
                 rx.onRemoteFileCancel(Json.str(j, "mid", ""));
                 break;
@@ -2441,6 +2474,20 @@ final LinkCall call = new LinkCall(this);
             s.close();
             return;
         }
+        // ===== 后台入向闸门（身份级复核）=====
+        // adopt 阶段按源 IP 判不出「已配对设备换了 IPv6 临时地址」，这里已知 deviceId，按身份再判一次：
+        // 已知设备（换成哪个地址都认得）→ 放行并转正；仍未知 → 此时才关门（不登记、不绑定、不写信任标记）。
+        if (s.gatePending) {
+            boolean trustedById = store != null && store.isTrustedAddr(pid);
+            if (!trustedById) {
+                log("后台拒接陌生设备入向连接：" + s.remoteIp() + "（peer=" + pid + "）");
+                s.close();
+                sessions.remove(s);
+                return;
+            }
+            s.gatePending = false;
+            log("后台放行连接：" + s.remoteIp() + " 是已知设备（" + pid + "）");
+        }
         // ===== 2 期：数据通道（lane）连接只挂载，不注册 peer、不参与去重 =====
         s.peerLanes = Math.max(1, Json.integer(j, "lanes", 1));
         int jlane = Json.integer(j, "lane", 0);
@@ -2508,10 +2555,13 @@ final LinkCall call = new LinkCall(this);
         s.caps.dl = Json.bool(j, "dl", false);
         // 数据流量确认(v2.7):老端不带该位→不发data_ask,退回老口径
         s.caps.dm = Json.bool(j, "dm", false);
+        // 清单拉取式文件夹传输：老端不带该位 → 走旧推送流程
+        s.caps.dp = Json.bool(j, "dp", false);
         log("握手成功 ← " + s.peerName + "(" + pid + ") " + (s.outgoing ? "出向" : "入向")
                 + " @ " + s.remoteIp()
                 + " caps[vid=" + s.caps.vid + ", cam=" + s.caps.cam + ", vcodec=" + vc
-                + ", hs=" + s.caps.hs + ", hd=" + s.caps.hd + ", dl=" + s.caps.dl + "]");
+                + ", hs=" + s.caps.hs + ", hd=" + s.caps.hd + ", dl=" + s.caps.dl
+                + ", dp=" + s.caps.dp + "]");
 
         Session exist = byPeer.get(pid);
         if (exist != null && exist != s && !exist.closed) {
@@ -2844,6 +2894,12 @@ final LinkCall call = new LinkCall(this);
         }
         if (s.caps.hs) {
             runFrameTask("hsync_start", () -> hsync.startHsync(s));
+        }
+        // 清单拉取式文件夹任务（dp）：断线/重启重连后恢复——接收端续拉未完成成员，发送端续供清单
+        try {
+            dir.onSessionReady(s);
+        } catch (Throwable t) {
+            log("恢复文件夹拉取任务失败: " + t);
         }
     }
 
@@ -3196,6 +3252,10 @@ final LinkCall call = new LinkCall(this);
     /** 在途发送的归属:mid→对端IP(清空会话前用来判断该设备是否还有传输在途) */
     final ConcurrentHashMap<String, String> inFlightPeer =
             new ConcurrentHashMap<String, String>();
+
+    /** 已排进发送串行队列的「待发补发」任务 mid：同一 mid 不重复排队（sync_req 风暴不再叠任务） */
+    final java.util.Set<String> resendQueued =
+            java.util.Collections.newSetFromMap(new ConcurrentHashMap<String, Boolean>());
 
     /** 在途发送：mid → 最近一次写出新字节的时刻（发送停滞看门狗用） */
     final ConcurrentHashMap<String, Long> sendLastAt =
@@ -4000,6 +4060,10 @@ final LinkCall call = new LinkCall(this);
         if (mid == null || mid.isEmpty()) {
             return;
         }
+        // 清单拉取式文件夹任务（dp）：取消要写持久化墓碑 + 通知对端 dir_state(cancelled)
+        if (dir.handleCancelFile(mid)) {
+            return;
+        }
         cancelled.add(mid);
         markCanceled(mid);
         dirHaveBox.remove(mid);
@@ -4177,6 +4241,10 @@ final LinkCall call = new LinkCall(this);
                     store.removePending(p.mid);
                     continue;
                 }
+                // 正在传或已排队补发的条目：不再重复入队（防 sync_req 风暴把同一条目叠成一串补发任务）
+                if (inFlight.contains(p.mid) || !resendQueued.add(p.mid)) {
+                    continue;
+                }
                 final String destF = dest;
                 File path = new File(p.filePath);
                 final List<File> files = new ArrayList<File>();
@@ -4226,7 +4294,13 @@ final LinkCall call = new LinkCall(this);
                 //  与手动发送共用同一条队列——补发不许与在途传输并行,否则一次握手就能同时开出几十条补发流("几十个文件一起发就乱"的来源之一)
                 final File fpath = path;
                 enqueueFileSend("补发 " + p.fileName,
-                        () -> send.resendPendingFile(destF, p, fpath, files, emptyDirs, skipped[0]));
+                        () -> {
+                            try {
+                                send.resendPendingFile(destF, p, fpath, files, emptyDirs, skipped[0]);
+                            } finally {
+                                resendQueued.remove(p.mid);
+                            }
+                        });
             }
         }
     }

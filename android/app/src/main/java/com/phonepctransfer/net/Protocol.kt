@@ -19,14 +19,14 @@ object Protocol {
     const val DEFAULT_TCP_PORT = 28765
     const val DEFAULT_UDP_PORT = 28766
 
-    /** JSON 控制帧上限 8 MB（载荷长度字段也用它约束二进制帧） */
+    /** 单帧上限 8 MB（JSON 控制帧与二进制帧长度同受它约束；局域网固定 8M 载荷、公网固定 512K 载荷） */
     const val MAX_FRAME = 8 * 1024 * 1024
 
     /**
      * 文件分片大小（原始字节，二进制帧）。
      * <p>v3 起 4MB：帧数降到 1/4，帧头/刷缓冲/syscall 次数同步下降，长肥管道下单帧窗口利用率更高。
      * ⚠️ 该值参与接收端 offset 换算（{@code seq * CHUNK_SIZE}），收发两端必须一致，改动等于换协议。
-     * <p>注意：**这不是线上每帧的实际大小**。单文件发送走 [AdaptiveFrame]（1M 起步、8M 封顶），
+     * <p>注意：**这不是线上每帧的实际大小**。发送端按对端地址固定分片（局域网 8M / 公网 512K，见 [frameSizeForIp]），
      * 这里的 4MB 只是「续传偏移/多通道单元」的换算单位与 hello 兼容闸门。
      */
     const val CHUNK_SIZE = 4 * 1024 * 1024
@@ -49,7 +49,7 @@ object Protocol {
     }
 
     /**
-     * 接收端缓冲池单块大小：每块 8MB（2026-11-22 由 4MB 抬到 8MB，与发送端自适应顶档齐平），
+     * 接收端缓冲池单块大小：每块 8MB（与单帧上限 MAX_FRAME 一致，局域网固定 8M 帧可整块直读），
      * 3 块轮转（见 LinkReceive.RX_BUF_COUNT），攒满 1MB 即交落盘线程。
      * <p>必须 ≥ 发送端最大帧，否则大帧走不进「直接读进轮转缓冲」的零拷贝路径，退化成每帧现分配。
      * ⚠️ 该值不进 hello 校验，单端改了不会拒连，只会让对端退化成逐帧分配 —— 所以仍要双端一起改。
@@ -421,6 +421,7 @@ object Protocol {
         .put("hd", true)           // 本端支持「消息删除同步」（msg_del，v2.4 起；老端忽略）
         .put("dl", true)           // 本端支持「文件夹完整性校验」（dir_meta.list/dir_end/dir_missing，v2.6 起；老端忽略）
         .put("dm", true)           // 本端支持「数据流量确认」（data_ask/data_ans，v2.7 起；老端忽略）
+        .put("dp", true)           // 本端支持「清单拉取式文件夹传输」（dir_manifest/dir_pull/校验值；老端忽略）
         // P4-1 32MB 分块校验 / P4-5 配对能力；老端不带 → onHello 拒连并提示同时升级
         .put("blk", BLOCK_SIZE)
         .put("pr", true)
@@ -704,6 +705,61 @@ object Protocol {
     fun ack(mid: String, ok: Boolean): JSONObject = msg("ack")
         .put("mid", mid)
         .put("ok", ok)
+
+    // ==================== 清单拉取式文件夹传输（dp） ====================
+
+    /** 文件夹清单：list/sizes/sha 三数组逐项对应（相对路径、字节数、SHA-256） */
+    fun dirManifest(
+        mid: String, name: String, fileCount: Int, totalSize: Long,
+        list: List<String>, sizes: List<Long>, sha: List<String>, skipped: Int = 0
+    ): JSONObject {
+        val m = msg("dir_manifest")
+            .put("mid", mid)
+            .put("name", name)
+            .put("fileCount", fileCount)
+            .put("totalSize", totalSize)
+            .put("list", org.json.JSONArray(list))
+            .put("sizes", org.json.JSONArray(sizes))
+            .put("sha", org.json.JSONArray(sha))
+        if (skipped > 0) m.put("skipped", skipped)
+        return m
+    }
+
+    /** 接收端按清单逐个拉取成员：p = 相对路径 */
+    fun dirPull(mid: String, p: String): JSONObject = msg("dir_pull")
+        .put("mid", mid)
+        .put("p", p)
+
+    /** 接收端回传某成员校验结果 */
+    fun dirFileAck(mid: String, p: String, ok: Boolean, err: String = ""): JSONObject {
+        val m = msg("dir_file_ack").put("mid", mid).put("p", p).put("ok", ok)
+        if (err.isNotEmpty()) m.put("err", err)
+        return m
+    }
+
+    /** 接收端回传文件夹整体进度（节流） */
+    fun dirProgress(mid: String, done: Int, bytes: Long, total: Int, totalBytes: Long): JSONObject =
+        msg("dir_progress")
+            .put("mid", mid)
+            .put("done", done)
+            .put("bytes", bytes)
+            .put("total", total)
+            .put("totalBytes", totalBytes)
+
+    /** 接收端宣告拉取全部结束（含失败清单） */
+    fun dirDone(mid: String, ok: Boolean, failed: List<String>, reason: String = ""): JSONObject {
+        val m = msg("dir_done").put("mid", mid).put("ok", ok).put("failed", org.json.JSONArray(failed))
+        if (reason.isNotEmpty()) m.put("reason", reason)
+        return m
+    }
+
+    /** 目录任务状态通知/应答：state ∈ active/cancelled/done；ack=true 表示对取消通知的确认 */
+    fun dirState(mid: String, state: String, reason: String = "", ack: Boolean = false): JSONObject {
+        val m = msg("dir_state").put("mid", mid).put("state", state)
+        if (reason.isNotEmpty()) m.put("reason", reason)
+        if (ack) m.put("ack", true)
+        return m
+    }
 
     // ==================== 语音通话 ====================
 

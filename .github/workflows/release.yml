@@ -180,16 +180,7 @@ jobs:
           cat > notes.md <<EOF
           ## 更新日志
 
-          - 修复一些显示问题：聊天输入框紧凑模式下文字与占位文案被裁切、"+"按钮及其菜单挤占输入文字区
-          - 打包脚本收尾自动结束 Gradle/Kotlin 常驻进程，释放内存
-
-          | 平台 | 文件 | 说明 |
-          |---|---|---|
-          | Android | PhonePcTransfer-$APP_VERSION.apk | Android 8.0+，直接安装 |
-          | Windows | PhonePcTransfer-$APP_VERSION.msi | 一键安装，含运行时与 ffmpeg |
-          | 任意桌面 | PhonePcTransfer-PC.jar | 免安装，需 JDK 17+ |
-
-          CI 使用独立签名证书，装 Release 版前请先卸载本地开发包。
+          - 修复传输文件夹可能造成的错误，修复其它问题
           EOF
           TAG="v$APP_VERSION"
           if [ "${{ github.event_name }}" = "push" ]; then

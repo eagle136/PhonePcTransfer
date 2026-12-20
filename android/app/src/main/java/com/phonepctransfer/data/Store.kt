@@ -378,6 +378,10 @@ class Store(ctx: Context) {
 
     fun loadPending(): List<MsgItem> = synchronized(lock) { cacheOrLoadPending().toList() }
 
+    fun hasPending(mid: String): Boolean = synchronized(lock) {
+        mid.isNotEmpty() && cacheOrLoadPending().any { it.mid == mid }
+    }
+
     fun clearPending() = synchronized(lock) { writePending(emptyList()) }
 
     /**
@@ -392,6 +396,8 @@ class Store(ctx: Context) {
         runCatching { tombFile.delete() }
         runCatching { partialsFile.delete() }
         runCatching { deliveredFile.delete() }
+        runCatching { dirTaskFile.delete() }
+        dirTaskCache = null
         runCatching {
             appCtx.filesDir.listFiles()
                 ?.filter { it.name.startsWith("history.legacy-") }
@@ -696,6 +702,66 @@ class Store(ctx: Context) {
             }.onFailure { Log.w(TAG, "查已存文件失败: ${it.message}") }
             return hit
         }
+    }
+
+    // ==================== 清单拉取式文件夹任务（dir_tasks.json，dp 流程） ====================
+
+    private val dirTaskFile = File(ctx.filesDir, "dir_tasks.json")
+    private var dirTaskCache: MutableList<JSONObject>? = null
+
+    private fun loadDirTasksRaw(): MutableList<JSONObject> {
+        dirTaskCache?.let { return it }
+        val out = mutableListOf<JSONObject>()
+        runCatching {
+            if (dirTaskFile.exists()) {
+                val t = dirTaskFile.readText(StandardCharsets.UTF_8).trim()
+                if (t.isNotEmpty()) {
+                    val arr = org.json.JSONArray(t)
+                    for (i in 0 until arr.length()) arr.optJSONObject(i)?.let { out.add(it) }
+                }
+            }
+        }.onFailure { Log.w(TAG, "读 dir_tasks.json 失败: ${it.message}") }
+        dirTaskCache = out
+        return out
+    }
+
+    private fun writeDirTasksRaw(list: MutableList<JSONObject>) {
+        runCatching {
+            dirTaskFile.writeText(org.json.JSONArray(list).toString(), StandardCharsets.UTF_8)
+        }.onFailure { Log.w(TAG, "写 dir_tasks.json 失败: ${it.message}") }
+        dirTaskCache = list
+    }
+
+    fun getDirTask(mid: String): JSONObject? = synchronized(lock) {
+        loadDirTasksRaw().firstOrNull { it.optString("mid") == mid }
+    }
+
+    fun loadDirTasks(): List<JSONObject> = synchronized(lock) {
+        loadDirTasksRaw().map { JSONObject(it.toString()) }
+    }
+
+    fun saveDirTask(task: JSONObject) {
+        val mid = task.optString("mid")
+        if (mid.isEmpty()) return
+        synchronized(lock) {
+            val cur = loadDirTasksRaw()
+            val copy = JSONObject(task.toString())
+            val idx = cur.indexOfFirst { it.optString("mid") == mid }
+            if (idx >= 0) cur[idx] = copy else cur.add(copy)
+            val now = System.currentTimeMillis()
+            val keepMs = 14L * 24 * 3600 * 1000
+            val keep = cur.filter {
+                val st = it.optString("state")
+                st == "active" || now - it.optLong("updatedAt", now) < keepMs
+            }.toMutableList()
+            writeDirTasksRaw(keep)
+        }
+    }
+
+    fun removeDirTask(mid: String) = synchronized(lock) {
+        val cur = loadDirTasksRaw()
+        val removed = cur.removeAll { it.optString("mid") == mid }
+        if (removed) writeDirTasksRaw(cur)
     }
 
     private companion object {

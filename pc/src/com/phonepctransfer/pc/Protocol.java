@@ -28,14 +28,14 @@ public final class Protocol {
     public static final int PROTO_VER = 4;
     public static final int DEFAULT_TCP_PORT = 28765;
     public static final int DEFAULT_UDP_PORT = 28766;
-    /** JSON 控制帧上限 8 MB（二进制帧长度同样受它约束） */
+    /** 单帧上限 8 MB（二进制帧长度同样受它约束；局域网固定 8M 载荷、公网固定 512K 载荷） */
     public static final int MAX_FRAME = 8 * 1024 * 1024;
     /**
      * 文件分片大小（原始字节，二进制帧）。
      * <p>v3 起 4MB：帧数降到 1/4，帧头/刷缓冲/syscall 次数同步下降，长肥管道下单帧窗口利用率更高。
      * ⚠️ 该值参与接收端 offset 换算（seq * CHUNK_SIZE），收发两端必须一致，改动等于换协议。
-     * <p>注意：**这不是线上每帧的实际大小**。单文件发送走 {@code AdaptiveFrame}（1M 起步、8M 封顶），
-     * 这里的 4MB 只是「续传偏移/多通道单元」的换算单位与 hello 兼容闸门。
+     * <p>注意：**这不是线上每帧的实际大小**。发送端按对端地址固定分片（局域网 8M / 公网 512K，见
+     * {@code LinkSend.frameSizeForIp}），这里的 4MB 只是「续传偏移/多通道单元」的换算单位与 hello 兼容闸门。
      */
     public static final int CHUNK_SIZE = 4 * 1024 * 1024;
 
@@ -46,7 +46,7 @@ public final class Protocol {
     public static final int MAX_TEXT_CHARS = 16384;
 
     /**
-     * 接收端缓冲池单块大小：每块 8MB（2026-11-22 由 4MB 抬到 8MB，与发送端自适应顶档齐平），
+     * 接收端缓冲池单块大小：每块 8MB（与单帧上限 MAX_FRAME 一致，局域网固定 8M 帧可整块直读），
      * 3 块轮转（见 LinkReceive.RX_BUF_COUNT），攒满 1MB 即交落盘线程。
      * <p>必须 ≥ 发送端最大帧，否则大帧走不进「直接读进轮转缓冲」的零拷贝路径，退化成每帧现分配。
      * ⚠️ 该值不进 hello 校验，单端改了不会拒连，只会让对端退化成逐帧分配 —— 所以仍要双端一起改。
@@ -590,6 +590,8 @@ public final class Protocol {
         m.put("dl", Boolean.TRUE);
         // 数据流量确认（v2.7）：PC 恒为「不在运营商数据网络」，收到 data_ask 一律自动同意
         m.put("dm", Boolean.TRUE);
+        // 清单拉取式文件夹传输（manifest + dir_pull + 校验值）：老端不带 → false → 走旧推送流程
+        m.put("dp", Boolean.TRUE);
         // P4-1 分块校验 / P4-5 配对能力（老端不带 → false，由 onHello 拒绝并提示同时升级）
         m.put("blk", Integer.valueOf(BLOCK_SIZE));
         m.put("pr", Boolean.TRUE);
@@ -1002,6 +1004,83 @@ public final class Protocol {
         Map<String, Object> m = msg("ack");
         m.put("mid", mid);
         m.put("ok", Boolean.valueOf(ok));
+        return m;
+    }
+
+    // ==================== 清单拉取式文件夹传输（dp） ====================
+
+    /** 文件夹清单：list/sizes/sha 三数组逐项对应（相对路径、字节数、SHA-256） */
+    public static Map<String, Object> dirManifest(String mid, String name, int fileCount, long totalSize,
+                                                  List<String> list, List<Long> sizes, List<String> sha,
+                                                  int skipped) {
+        Map<String, Object> m = msg("dir_manifest");
+        m.put("mid", mid);
+        m.put("name", name);
+        m.put("fileCount", Integer.valueOf(fileCount));
+        m.put("totalSize", Long.valueOf(totalSize));
+        m.put("list", list == null ? new ArrayList<String>() : list);
+        m.put("sizes", sizes == null ? new ArrayList<Long>() : sizes);
+        m.put("sha", sha == null ? new ArrayList<String>() : sha);
+        if (skipped > 0) {
+            m.put("skipped", Integer.valueOf(skipped));
+        }
+        return m;
+    }
+
+    /** 接收端按清单逐个拉取成员：p = 相对路径 */
+    public static Map<String, Object> dirPull(String mid, String p) {
+        Map<String, Object> m = msg("dir_pull");
+        m.put("mid", mid);
+        m.put("p", p);
+        return m;
+    }
+
+    /** 接收端回传某成员校验结果 */
+    public static Map<String, Object> dirFileAck(String mid, String p, boolean ok, String err) {
+        Map<String, Object> m = msg("dir_file_ack");
+        m.put("mid", mid);
+        m.put("p", p);
+        m.put("ok", Boolean.valueOf(ok));
+        if (err != null && !err.isEmpty()) {
+            m.put("err", err);
+        }
+        return m;
+    }
+
+    /** 接收端回传文件夹整体进度（节流） */
+    public static Map<String, Object> dirProgress(String mid, int done, long bytes, int total, long totalBytes) {
+        Map<String, Object> m = msg("dir_progress");
+        m.put("mid", mid);
+        m.put("done", Integer.valueOf(done));
+        m.put("bytes", Long.valueOf(bytes));
+        m.put("total", Integer.valueOf(total));
+        m.put("totalBytes", Long.valueOf(totalBytes));
+        return m;
+    }
+
+    /** 接收端宣告拉取全部结束（含失败清单） */
+    public static Map<String, Object> dirDone(String mid, boolean ok, List<String> failed, String reason) {
+        Map<String, Object> m = msg("dir_done");
+        m.put("mid", mid);
+        m.put("ok", Boolean.valueOf(ok));
+        m.put("failed", failed == null ? new ArrayList<String>() : failed);
+        if (reason != null && !reason.isEmpty()) {
+            m.put("reason", reason);
+        }
+        return m;
+    }
+
+    /** 目录任务状态通知/应答：state ∈ active/cancelled/done；ack=true 表示这是对取消通知的确认 */
+    public static Map<String, Object> dirState(String mid, String state, String reason, boolean ack) {
+        Map<String, Object> m = msg("dir_state");
+        m.put("mid", mid);
+        m.put("state", state);
+        if (reason != null && !reason.isEmpty()) {
+            m.put("reason", reason);
+        }
+        if (ack) {
+            m.put("ack", Boolean.TRUE);
+        }
         return m;
     }
 
